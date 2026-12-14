@@ -1,6 +1,6 @@
-From c294da622ab8c136c900762ca4913d380363eed0 Mon Sep 17 00:00:00 2001
+From ecf8dcbe8028fe4165ceee4e77fe9a30b89a27eb Mon Sep 17 00:00:00 2001
 From: Mark Dymek <mark@dymek.me>
-Date: Fri, 27 Nov 2026 00:34:44 -0500
+Date: Sat, 28 Nov 2026 01:37:24 -0500
 Subject: [PATCH] win32u: Draw into windows of other processes through shared
  memory.
 
@@ -10,20 +10,23 @@ silently lost. This breaks Chromium-based apps (Steam, CEF) whose GPU
 process draws the UI into a browser-process window with GetDC.
 
 Draw into a shared memory surface instead, and on ReleaseDC send it to
-the toplevel's owner, which copies the dirty area into its window.
+the toplevel's owner. The owner copies the dirty area through a DC for
+the same window with the same clipping flags, so the copy is clipped to
+the window's visible region and placed and scaled by the owner's own
+surface.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- dlls/win32u/dce.c            | 247 +++++++++++++++++++++++++++++++++++
+ dlls/win32u/dce.c            | 245 +++++++++++++++++++++++++++++++++++
  dlls/win32u/driver.c         |   6 +
  dlls/win32u/message.c        |   2 +
  dlls/win32u/spy.c            |   3 +-
  dlls/win32u/win32u_private.h |   2 +
  include/ntuser.h             |   1 +
- 6 files changed, 260 insertions(+), 1 deletion(-)
+ 6 files changed, 258 insertions(+), 1 deletion(-)
 
 diff --git a/dlls/win32u/dce.c b/dlls/win32u/dce.c
-index 67d3dc84bc7..859bb3db29a 100644
+index 67d3dc84bc7..9341baee24f 100644
 --- a/dlls/win32u/dce.c
 +++ b/dlls/win32u/dce.c
 @@ -41,6 +41,7 @@ struct dce
@@ -34,7 +37,7 @@ index 67d3dc84bc7..859bb3db29a 100644
      LONG        count;         /* usage count; 0 or 1 for cache DCEs, always 1 for window DCEs,
                                    always >= 1 for class DCEs */
  };
-@@ -809,6 +810,238 @@ static void dump_rdw_flags(UINT flags)
+@@ -809,6 +810,236 @@ static void dump_rdw_flags(UINT flags)
  #undef RDW_FLAGS
  }
  
@@ -225,12 +228,11 @@ index 67d3dc84bc7..859bb3db29a 100644
 +LRESULT flush_xproc_surface( HWND toplevel, HANDLE section )
 +{
 +    const struct xproc_shared *shared;
-+    struct ratio dpi = get_dpi_for_window( toplevel );
 +    SIZE_T view_size = 0;
 +    void *view = NULL;
 +    BITMAPINFO info;
-+    RECT dirty, top_rect, rect;
-+    UINT height;
++    RECT dirty;
++    UINT height, flags;
 +    HWND hwnd;
 +    HDC hdc;
 +
@@ -247,24 +249,23 @@ index 67d3dc84bc7..859bb3db29a 100644
 +    info.bmiHeader = shared->info;
 +    height = abs( info.bmiHeader.biHeight );
 +
-+    /* where the drawing DC's origin is, relative to our window DC */
-+    get_window_rect( toplevel, &top_rect, dpi );
-+    if (shared->dcx_flags & DCX_WINDOW) get_window_rect( hwnd, &rect, dpi );
-+    else if (get_client_rect( hwnd, &rect, dpi )) map_window_points( hwnd, 0, (POINT *)&rect, 2, dpi );
++    /* Copy through a DC like the drawing one, for the same window: the dirty
++     * rectangle is only a bounding box, so this clips it to the window's
++     * visible region, and the window's position and DPI scaling come from our
++     * own surface. The app's own clip region on the drawing side is not known
++     * here. */
++    flags = shared->dcx_flags & (DCX_WINDOW | DCX_CLIPSIBLINGS | DCX_CLIPCHILDREN | DCX_PARENTCLIP);
 +
-+    TRACE( "toplevel %p hwnd %p dirty %s offset %d,%d\n", toplevel, hwnd, wine_dbgstr_rect( &dirty ),
-+           rect.left - top_rect.left, rect.top - top_rect.top );
++    TRACE( "toplevel %p hwnd %p dirty %s flags %#x\n", toplevel, hwnd, wine_dbgstr_rect( &dirty ), flags );
 +
-+    /* the drawing side already clipped to the visible region */
-+    if ((hdc = NtUserGetDCEx( toplevel, 0, DCX_CACHE | DCX_WINDOW )))
++    if ((hdc = NtUserGetDCEx( hwnd, 0, DCX_CACHE | flags )))
 +    {
-+        NtGdiSetDIBitsToDeviceInternal( hdc, rect.left - top_rect.left + dirty.left,
-+                                        rect.top - top_rect.top + dirty.top,
++        NtGdiSetDIBitsToDeviceInternal( hdc, dirty.left, dirty.top,
 +                                        dirty.right - dirty.left, dirty.bottom - dirty.top,
 +                                        dirty.left, height - dirty.bottom, 0, height,
 +                                        (char *)view + XPROC_BITS_OFFSET, &info,
 +                                        DIB_RGB_COLORS, 0, 0, FALSE, NULL );
-+        NtUserReleaseDC( toplevel, hdc );
++        NtUserReleaseDC( hwnd, hdc );
 +    }
 +    NtUnmapViewOfSection( GetCurrentProcess(), view );
 +    return 1;
@@ -273,7 +274,7 @@ index 67d3dc84bc7..859bb3db29a 100644
  /***********************************************************************
   *           update_visible_region
   *
-@@ -877,6 +1110,11 @@ static void update_visible_region( struct dce *dce )
+@@ -877,6 +1108,11 @@ static void update_visible_region( struct dce *dce )
              if (surface) window_surface_add_ref( surface );
              release_win_ptr( win );
          }
@@ -285,7 +286,7 @@ index 67d3dc84bc7..859bb3db29a 100644
      }
  
      if (!surface) SetRectEmpty( &top_rect );
-@@ -895,6 +1133,8 @@ static void release_dce( struct dce *dce )
+@@ -895,6 +1131,8 @@ static void release_dce( struct dce *dce )
      user_driver->pReleaseDC( dce->hwnd, dce->hdc );
  
      if (dce->clip_rgn) NtGdiDeleteObjectApp( dce->clip_rgn );
@@ -294,7 +295,7 @@ index 67d3dc84bc7..859bb3db29a 100644
      dce->clip_rgn = 0;
      dce->hwnd     = 0;
      dce->flags   &= DCX_CACHE;
-@@ -1231,6 +1471,7 @@ void invalidate_dce( WND *win, const RECT *old_rect )
+@@ -1231,6 +1469,7 @@ void invalidate_dce( WND *win, const RECT *old_rect )
  static INT release_dc( HWND hwnd, HDC hdc, BOOL end_paint )
  {
      struct list drawables = LIST_INIT( drawables );
@@ -302,7 +303,7 @@ index 67d3dc84bc7..859bb3db29a 100644
      struct dce *dce;
      BOOL ret = FALSE;
  
-@@ -1240,6 +1481,7 @@ static INT release_dc( HWND hwnd, HDC hdc, BOOL end_paint )
+@@ -1240,6 +1479,7 @@ static INT release_dc( HWND hwnd, HDC hdc, BOOL end_paint )
      dce = get_dc_dce( hdc );
      if (dce && dce->count && dce->hwnd)
      {
@@ -310,7 +311,7 @@ index 67d3dc84bc7..859bb3db29a 100644
          if (!(dce->flags & DCX_NORESETATTRS)) set_dce_flags( dce->hdc, DCHF_RESETDC );
          if (end_paint || (dce->flags & DCX_CACHE)) delete_clip_rgn( dce );
          if (dce->flags & DCX_CACHE)
-@@ -1252,6 +1494,11 @@ static INT release_dc( HWND hwnd, HDC hdc, BOOL end_paint )
+@@ -1252,6 +1492,11 @@ static INT release_dc( HWND hwnd, HDC hdc, BOOL end_paint )
      }
      user_unlock();
  
