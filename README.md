@@ -104,6 +104,16 @@ you build includes it.
 
 - `0001-win32u-...`: lets one process draw into a window that belongs to another process.
   Without it, Steam and other apps built on Chromium (CEF) show a black window.
+- `0002-ntdll-...`: restores the Windows TEB `%gs` base in `sigsys_handler()` on macOS before
+  entering the syscall dispatcher. Without it, games that execute direct `syscall` instructions
+  (such as Fallout 76) fault inside `ntdll` and get `STATUS_ACCESS_VIOLATION`.
+- `0003-ntdll-...`: resolves `GLOBALROOT\` and `Global\` namespace symlinks in
+  `get_dos_prefix_len()` and canonicalizes the DOS prefix to `\??\`. Without it, `NtCreateFile`
+  fails on paths like `\??\GLOBALROOT\??\C:\...` (used by Fallout 76's self-loader).
+- `0004-ntdll-...`: recovers from Rosetta 2 self-modifying-code `SIGBUS` write faults on RWX
+  pages in `virtual_handle_fault()` and invalidates stale cross-page translations. Without it,
+  games that decrypt code on-demand across 4KB page boundaries (such as Fallout 76) hit an
+  unexpected write Access Violation on `PAGE_EXECUTE_READWRITE` pages.
 
 If you change the patches after a build, reset the Wine source first. The build stops
 and prints the command to do this.
