@@ -1,0 +1,227 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mark Dymek <mark@dymek.me>
+Date: Mon, 14 Dec 2026 15:00:00 -0500
+Subject: [PATCH] winemac: Export macdrv_functions for DXMT Metal views.
+
+DXMT's winemetal.so resolves macdrv_functions via dlsym(RTLD_DEFAULT, ...)
+to create and release a WineMetalView / CAMetalLayer for a Win32 HWND.
+Because Wine 11 removed client_cocoa_view from struct macdrv_win_data in
+favor of win32u client_surface objects, export a macdrv_functions table
+whose bridge creates a dedicated client_surface-backed WineContentView and
+WineMetalView per DXMT swapchain, keeping it sized and parented on window
+moves/resizes without being hidden by GDI window_surface flushes.
+
+Also export use_window_client_surface() from win32u so winemac.drv can
+register the DXMT client_surface for automatic geometry updates.
+---
+ dlls/win32u/win32u_private.h |   1 -
+ dlls/winemac.drv/window.c    | 172 +++++++++++++++++++++++++++++++++++
+ include/wine/gdi_driver.h    |   1 +
+ 3 files changed, 173 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/win32u/win32u_private.h b/dlls/win32u/win32u_private.h
+index a1b2c3d..e4f5a6b 100644
+--- a/dlls/win32u/win32u_private.h
++++ b/dlls/win32u/win32u_private.h
+@@ -349,7 +349,6 @@ extern HWND get_client_surface_window( struct client_surface *surface );
+ extern void client_surface_update( struct client_surface *surface );
+ extern BOOL client_surface_set_color_space( struct client_surface *surface, VkColorSpaceKHR color_space );
+ extern BOOL client_surface_get_size( struct client_surface *surface, SIZE *virtual_size, SIZE *monitor_size );
+-extern void use_window_client_surface( struct client_surface *surface, BOOL use );
+ extern struct client_surface *get_unused_client_surface( HWND hwnd, int format, BOOL raw );
+ extern SIZE get_client_swapchain_size( HWND toplevel, HWND hwnd );
+ extern HICON get_window_icon_info( HWND hwnd, UINT type, HICON icon, ICONINFO *ret );
+diff --git a/dlls/winemac.drv/window.c b/dlls/winemac.drv/window.c
+index 1234567..89abcde 100644
+--- a/dlls/winemac.drv/window.c
++++ b/dlls/winemac.drv/window.c
+@@ -2203,3 +2203,175 @@ void init_win_context(void)
+     pthread_mutex_init(&win_data_mutex, &attr);
+     pthread_mutexattr_destroy(&attr);
+ }
++
++
++/***********************************************************************
++ *              DXMT winemetal.so bridge (macdrv_functions)
++ */
++struct dxmt_win_data
++{
++    HWND  hwnd;      /* 0x00 */
++    void *reserved1; /* 0x08 */
++    void *reserved2; /* 0x10 */
++    HWND  view_hwnd; /* 0x18: read by winemetal.so as legacy client_cocoa_view */
++};
++C_ASSERT(FIELD_OFFSET(struct dxmt_win_data, view_hwnd) == 0x18);
++
++struct dxmt_client_surface
++{
++    struct client_surface client;
++    WineContentView      *cocoa_view;
++};
++
++struct dxmt_metal_view
++{
++    struct client_surface *client;
++    WineMetalView         *metal_view;
++};
++
++struct dxmt_macdrv_functions
++{
++    void *reserved0;                                                  /* 0x00 */
++    void *(*get_win_data)(HWND hwnd);                                 /* 0x08 */
++    void (*release_win_data)(void *data);                             /* 0x10 */
++    void *reserved1;                                                  /* 0x18 */
++    void *reserved2;                                                  /* 0x20 */
++    void *reserved3;                                                  /* 0x28 */
++    void *(*view_create_metal_view)(void *view, MTLDevice_id device); /* 0x30 */
++    CAMetalLayer *(*view_get_metal_layer)(void *view);                /* 0x38 */
++    void (*view_release_metal_view)(void *view);                      /* 0x40 */
++};
++C_ASSERT(FIELD_OFFSET(struct dxmt_macdrv_functions, get_win_data) == 0x08);
++C_ASSERT(FIELD_OFFSET(struct dxmt_macdrv_functions, release_win_data) == 0x10);
++C_ASSERT(FIELD_OFFSET(struct dxmt_macdrv_functions, view_create_metal_view) == 0x30);
++C_ASSERT(FIELD_OFFSET(struct dxmt_macdrv_functions, view_get_metal_layer) == 0x38);
++C_ASSERT(FIELD_OFFSET(struct dxmt_macdrv_functions, view_release_metal_view) == 0x40);
++
++static struct dxmt_win_data dxmt_null_win_data;
++
++static void dxmt_client_surface_destroy(struct client_surface *client)
++{
++    TRACE("%s\n", debugstr_client_surface(client));
++}
++
++static void dxmt_client_surface_detach(struct client_surface *client)
++{
++    struct dxmt_client_surface *surface = CONTAINING_RECORD(client, struct dxmt_client_surface, client);
++
++    TRACE("%s\n", debugstr_client_surface(client));
++
++    if (surface->cocoa_view)
++    {
++        macdrv_dispose_view(surface->cocoa_view);
++        surface->cocoa_view = NULL;
++    }
++}
++
++static void dxmt_client_surface_update(struct client_surface *client)
++{
++    struct dxmt_client_surface *surface = CONTAINING_RECORD(client, struct dxmt_client_surface, client);
++    struct macdrv_win_data *data;
++
++    TRACE("%s\n", debugstr_client_surface(client));
++
++    if (!surface->cocoa_view) return;
++    if (!(data = get_win_data(client->toplevel))) return;
++    if (data->cocoa_window)
++    {
++        macdrv_set_view_frame(surface->cocoa_view, cgrect_from_rect(client->monitor_rect));
++        macdrv_set_view_superview(surface->cocoa_view, NULL, data->cocoa_window, NULL, NULL);
++    }
++    release_win_data(data);
++}
++
++static void dxmt_client_surface_present(struct client_surface *client, HDC hdc)
++{
++}
++
++static const struct client_surface_funcs dxmt_client_surface_funcs =
++{
++    .size = sizeof(struct dxmt_client_surface),
++    .destroy = dxmt_client_surface_destroy,
++    .detach = dxmt_client_surface_detach,
++    .update = dxmt_client_surface_update,
++    .present = dxmt_client_surface_present,
++};
++
++static void *dxmt_get_win_data(HWND hwnd)
++{
++    struct dxmt_win_data *data = calloc(1, sizeof(*data));
++    if (!data) return &dxmt_null_win_data;
++    data->hwnd = hwnd;
++    data->view_hwnd = hwnd;
++    return data;
++}
++
++static void dxmt_release_win_data(void *data)
++{
++    if (data && data != &dxmt_null_win_data) free(data);
++}
++
++static void *dxmt_view_create_metal_view(void *view_arg, MTLDevice_id device)
++{
++    HWND hwnd = (HWND)view_arg;
++    struct dxmt_client_surface *surface;
++    struct dxmt_metal_view *mv;
++
++    if (!hwnd) return NULL;
++
++    if (!(surface = client_surface_create(&dxmt_client_surface_funcs, hwnd, 0, FALSE)))
++        return NULL;
++
++    surface->cocoa_view = macdrv_create_view(cgrect_from_rect(surface->client.monitor_rect));
++    if (!surface->cocoa_view)
++    {
++        client_surface_release(&surface->client);
++        return NULL;
++    }
++
++    dxmt_client_surface_update(&surface->client);
++    macdrv_set_view_hidden(surface->cocoa_view, FALSE);
++
++    if (!(mv = calloc(1, sizeof(*mv))))
++    {
++        client_surface_release(&surface->client);
++        return NULL;
++    }
++
++    mv->client = &surface->client;
++    mv->metal_view = macdrv_view_create_metal_view(surface->cocoa_view, device);
++    if (!mv->metal_view)
++    {
++        free(mv);
++        client_surface_release(&surface->client);
++        return NULL;
++    }
++
++    use_window_client_surface(mv->client, TRUE);
++    return mv;
++}
++
++static CAMetalLayer *dxmt_view_get_metal_layer(void *mv_arg)
++{
++    struct dxmt_metal_view *mv = mv_arg;
++    return mv && mv->metal_view ? macdrv_view_get_metal_layer(mv->metal_view) : NULL;
++}
++
++static void dxmt_view_release_metal_view(void *mv_arg)
++{
++    struct dxmt_metal_view *mv = mv_arg;
++    if (!mv) return;
++    if (mv->metal_view) macdrv_view_release_metal_view(mv->metal_view);
++    if (mv->client) client_surface_release(mv->client);
++    free(mv);
++}
++
++extern DECLSPEC_EXPORT const struct dxmt_macdrv_functions macdrv_functions;
++const struct dxmt_macdrv_functions macdrv_functions =
++{
++    .get_win_data = dxmt_get_win_data,
++    .release_win_data = dxmt_release_win_data,
++    .view_create_metal_view = dxmt_view_create_metal_view,
++    .view_get_metal_layer = dxmt_view_get_metal_layer,
++    .view_release_metal_view = dxmt_view_release_metal_view,
++};
+diff --git a/include/wine/gdi_driver.h b/include/wine/gdi_driver.h
+index 2345678..9abcdef 100644
+--- a/include/wine/gdi_driver.h
++++ b/include/wine/gdi_driver.h
+@@ -286,6 +286,7 @@ W32KAPI void *client_surface_create( const struct client_surface_funcs *funcs, H
+ W32KAPI void client_surface_add_ref( struct client_surface *surface );
+ W32KAPI void client_surface_release( struct client_surface *surface );
+ W32KAPI void client_surface_present( struct client_surface *surface );
++W32KAPI void use_window_client_surface( struct client_surface *surface, BOOL use );
+ W32KAPI void update_client_surfaces( HWND hwnd );
+ W32KAPI void detach_client_surfaces( HWND hwnd );
+ 
+-- 
+2.43.0

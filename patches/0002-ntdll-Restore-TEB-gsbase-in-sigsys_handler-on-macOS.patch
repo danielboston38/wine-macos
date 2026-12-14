@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mark Dymek <mark@dymek.me>
+Date: Mon, 14 Dec 2026 10:15:00 -0500
+Subject: [PATCH] ntdll: Restore TEB gsbase in sigsys_handler on macOS.
+
+On macOS, init_handler() switches gsbase from the Windows TEB to macOS's
+pthread_teb. sigsys_handler() redirects RIP to
+__wine_syscall_dispatcher_prolog_end, which immediately reads %gs:0x30
+expecting the Windows TEB. Without calling leave_handler() to restore
+gsbase to data->teb, %r13 is loaded as NULL/garbage and the dispatcher
+faults at 0x320(%r13), returning STATUS_ACCESS_VIOLATION for every direct
+syscall (breaking games like Fallout 76 that invoke Nt* syscalls directly).
+---
+ dlls/ntdll/unix/signal_x86_64.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/dlls/ntdll/unix/signal_x86_64.c b/dlls/ntdll/unix/signal_x86_64.c
+index 0d2f0993eaf..6e2f20b9f4e 100644
+--- a/dlls/ntdll/unix/signal_x86_64.c
++++ b/dlls/ntdll/unix/signal_x86_64.c
+@@ -2608,6 +2608,7 @@ static void sigsys_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+         frame->restore_flags |= CONTEXT_CONTROL;
+     }
+     RIP_sig(sigcontext) = (ULONG64)__wine_syscall_dispatcher_prolog_end_ptr;
++    leave_handler( data, sigcontext );
+ }
+ #endif
+ 
+-- 
+2.47.0

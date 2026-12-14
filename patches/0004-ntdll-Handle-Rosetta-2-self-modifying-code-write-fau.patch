@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mark Dymek <mark@dymek.me>
+Date: Mon, 14 Dec 2026 11:00:00 -0500
+Subject: [PATCH] ntdll: Handle Rosetta 2 self-modifying code write faults on RWX pages.
+
+On Apple Silicon under Rosetta 2, executing code on a PAGE_EXECUTE_READWRITE
+page causes Rosetta to strip VM_PROT_WRITE (dropping the region from prot=7 to
+prot=5) to track self-modifying code. When an executed block spans a 4KB page
+boundary and triggers SIGILL on the second page (as in Fallout 76's on-demand
+code decryptor VEH), a subsequent write to that second page is not intercepted
+by Rosetta and instead arrives in Wine's segv_handler as a SIGBUS write fault.
+
+Because Wine's page table already marks the page as RWX (without VPROT_WRITEWATCH),
+virtual_handle_fault() leaves ret as STATUS_ACCESS_VIOLATION. Furthermore,
+re-applying mprotect() to only the faulting 4KB page leaves Rosetta's stale
+cross-page translation cached under the preceding page.
+
+On macOS, when a write fault arrives on a page that Wine tracks as RWX,
+re-apply PROT_READ|PROT_WRITE|PROT_EXEC across the preceding executable page
+(when present) and the faulting page, restore exact per-page Wine protections
+via mprotect_range(), and return STATUS_SUCCESS.
+---
+ dlls/ntdll/unix/virtual.c | 25 +++++++++++++++++++++++++
+ 1 file changed, 25 insertions(+)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -4471,6 +4471,31 @@
+         {
+             if ((vprot & VPROT_WRITEWATCH) || is_write_watch_range( page, 1 ))
+                 ret = STATUS_SUCCESS;
++#ifdef __APPLE__
++            else if (get_unix_prot( vprot ) & PROT_EXEC)
++            {
++                /* Rosetta on Apple Silicon strips VM_PROT_WRITE from executed RWX
++                 * pages to detect self-modifying code, and can forward a write fault
++                 * (SIGBUS) when a cross-page translated block ends on this page.
++                 * Re-applying RWX across the preceding executable page (if any) and
++                 * this page restores write access and invalidates Rosetta's stale
++                 * translation cache without dropping PROT_EXEC on running threads.
++                 */
++                WARN( "re-enabling write access on Rosetta SMC-protected page %p (addr %p)\n", page, addr );
++                if (page >= (char *)host_page_size &&
++                    (get_unix_prot( get_host_page_vprot( page - host_page_size )) & PROT_EXEC) &&
++                    !mprotect( page - host_page_size, 2 * host_page_size, PROT_READ | PROT_WRITE | PROT_EXEC ))
++                {
++                    mprotect_range( page - host_page_size, 2 * host_page_size, 0, 0 );
++                    ret = STATUS_SUCCESS;
++                }
++                else if (!mprotect( page, host_page_size, PROT_READ | PROT_WRITE | PROT_EXEC ))
++                {
++                    mprotect_range( page, host_page_size, 0, 0 );
++                    ret = STATUS_SUCCESS;
++                }
++            }
++#endif
+         }
+     }
+     mutex_unlock( &virtual_mutex );
+-- 
+2.47.0

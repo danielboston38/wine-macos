@@ -18,7 +18,90 @@ export WINE_ROOT="$app/Contents/Resources/wine"
 export DYLD_FALLBACK_LIBRARY_PATH="$WINE_ROOT/lib:/usr/lib"
 export PATH="$app/Contents/MacOS:$WINE_ROOT/bin:$PATH"
 
+is_wine_builtin() {
+    local name=$1 target=$2 prefix=$3 dir
+    for dir in \
+        "$WINE_ROOT/bin" \
+        "$WINE_ROOT/lib/wine/x86_64-windows" \
+        "$WINE_ROOT/lib/wine/i386-windows" \
+        ${prefix:+"$prefix/drive_c/windows"} \
+        ${prefix:+"$prefix/drive_c/windows/system32"} \
+        ${prefix:+"$prefix/drive_c/windows/syswow64"}; do
+        [ -d "$dir" ] || continue
+        if [ -n "$(find -H "$dir" -maxdepth 1 \( -type f -o -type l \) \( -iname "$name" -o -iname "$target" \) 2>/dev/null)" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+resolve_prefix_exe() {
+    local arg=$1 prefix=$2 target drive_c entry base lower match
+    local search_dirs=() matches=()
+    RESOLVED_EXE=""
+
+    # Only resolve bare names (no flags, paths, drive letters, or wildcards).
+    case "$arg" in
+        ""|-*|*/*|*\\*|*:*|*\**|*\?*|*\[*) return 1 ;;
+    esac
+
+    case "$arg" in
+        *.[Ee][Xx][Ee]) target=$arg ;;
+        *.*) return 1 ;;
+        *) target="$arg.exe" ;;
+    esac
+
+    # Prefer local files in CWD (case-insensitive, with or without .exe).
+    if [ -n "$(find . -maxdepth 1 \( -type f -o -type l \) \( -iname "$arg" -o -iname "$target" \) 2>/dev/null)" ]; then
+        return 1
+    fi
+
+    [ -n "$prefix" ] || return 1
+    is_wine_builtin "$arg" "$target" "$prefix" && return 1
+    drive_c="$(cd "$prefix/drive_c" 2>/dev/null && pwd -P)" || return 1
+
+    for entry in "$drive_c"/*; do
+        [ -e "$entry" ] || continue
+        base=$(basename "$entry")
+        lower=$(printf '%s' "$base" | tr '[:upper:]' '[:lower:]')
+        if [ -d "$entry" ]; then
+            [ "$lower" = "windows" ] && continue
+            search_dirs+=("$entry")
+        elif [ -f "$entry" ]; then
+            if [ "$lower" = "$(printf '%s' "$target" | tr '[:upper:]' '[:lower:]')" ]; then
+                matches+=("$entry")
+            fi
+        fi
+    done
+
+    if [ ${#search_dirs[@]} -gt 0 ]; then
+        while IFS= read -r -d '' match; do
+            matches+=("$match")
+        done < <(find -H "${search_dirs[@]}" -maxdepth 5 -type f -iname "$target" -print0 2>/dev/null)
+    fi
+
+    if [ ${#matches[@]} -eq 1 ]; then
+        RESOLVED_EXE="${matches[0]}"
+        return 0
+    elif [ ${#matches[@]} -gt 1 ]; then
+        printf "wine: multiple executables match '%s':\n" "$arg" >&2
+        for match in "${matches[@]}"; do
+            printf '  %s\n' "$match" >&2
+        done
+        return 2
+    fi
+    return 1
+}
+
 if [ $# -gt 0 ]; then
+    rc=0
+    resolve_prefix_exe "$1" "${WINEPREFIX:-${HOME:+${HOME}/.wine}}" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        cd "$(dirname "$RESOLVED_EXE")"
+        exec "$WINE_ROOT/bin/wine" "$RESOLVED_EXE" "${@:2}"
+    elif [ "$rc" -eq 2 ]; then
+        exit 1
+    fi
     exec "$WINE_ROOT/bin/wine" "$@"
 fi
 exec open -a Terminal "$app/Contents/Resources/wine-shell.command"

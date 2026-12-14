@@ -49,6 +49,27 @@ set_overrides() {
     done
 }
 
+# check_no_dxmt <wine_bin>: refuse to mix DXVK with DXMT's builtin dxgi.dll.
+check_no_dxmt() {
+    local self=$1 target dir root
+    [ -e "$self" ] || return 0
+    while [ -L "$self" ]; do
+        target=$(readlink "$self")
+        case $target in
+            /*) self=$target ;;
+            *) self="$(dirname "$self")/$target" ;;
+        esac
+    done
+    dir=$(cd "$(dirname "$self")" 2>/dev/null && pwd -P) || return 0
+    case "$dir" in
+        */Contents/MacOS) root="$dir/../Resources/wine" ;;
+        */bin) root="$dir/.." ;;
+        *) return 0 ;;
+    esac
+    [ ! -d "$root/lib/wine/.dxmt-backup" ] \
+        || die "DXMT is installed in $root; uninstall it first: scripts/install-dxmt.sh --uninstall <prefix>"
+}
+
 main() {
     [ $# -eq 1 ] || die "usage: scripts/install-dxvk.sh <prefix>"
     local prefix tarball
@@ -56,6 +77,7 @@ main() {
     check_prefix "$prefix"
     WINE=${WINE:-$(command -v wine)} \
         || die "wine not on PATH; set WINE=/Applications/Wine-11.22.app/Contents/MacOS/wine"
+    check_no_dxmt "$WINE"
     tarball="$WORK_DIR/downloads/dxvk-macOS-$DXVK_VERSION.tar.gz"
     fetch_source "$DXVK_URL" "$DXVK_SHA256" "$tarball"
     copy_dlls "$tarball" "$prefix"
