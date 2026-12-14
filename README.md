@@ -62,11 +62,16 @@ From any other shell, call the launcher inside the app:
 /Applications/Wine-11.22.app/Contents/MacOS/wine notepad
 ```
 
-To type plain `wine` in any shell, link the launcher onto your PATH:
+To type plain `wine` and `wineserver` in any shell, link both onto your PATH:
 
 ```sh
 ln -s /Applications/Wine-11.22.app/Contents/MacOS/wine /usr/local/bin/wine
+ln -s /Applications/Wine-11.22.app/Contents/Resources/wine/bin/wineserver /usr/local/bin/wineserver
 ```
+
+If you run `winetricks`, either use the Terminal opened by double-clicking `Wine.app` (which exports `WINE`, `WINE_BIN`, and `WINESERVER` automatically) or pass `WINE_BIN=/Applications/Wine-11.22.app/Contents/Resources/wine/bin/wine` so `winetricks` inspects the Mach-O binary rather than the launcher script.
+
+When you pass a bare executable name (such as `wine steam.exe` or `wine fallout76`), the launcher searches installed apps in your active `WINEPREFIX`'s `drive_c`, switches to the app's directory, and runs it. Wine builtins (`winecfg`, `cmd.exe`, `reg`, etc.) and files in your current directory are left untouched.
 
 Always start Wine through this launcher, never through `Contents/Resources/wine/bin/wine`.
 Wine loads FreeType (fonts), GnuTLS (secure connections) and MoltenVK (Vulkan) by file name
