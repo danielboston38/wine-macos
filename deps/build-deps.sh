@@ -54,6 +54,9 @@ build_dep_sdl2() {
     cmake --install build
 }
 
+# Wine's wineusb.sys needs libusb; without it configure leaves the USB bus out.
+build_dep_libusb() { autotools_build --disable-examples-build --disable-tests-build; }
+
 # Prebuilt release: keep only the x86_64 slice. Wine ships its own Vulkan headers.
 build_dep_moltenvk() {
     mkdir -p "$DEPS_PREFIX/lib"

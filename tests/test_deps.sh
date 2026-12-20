@@ -52,12 +52,12 @@ if [ "${DEPS_IT:-}" = 1 ]; then
         foreign=$(otool -L "$lib" | grep -E '/opt/homebrew|/usr/local' || true)
         assert_eq "" "$foreign" "no Homebrew paths in $(basename "$lib")"
     done < <(find "$DEPS_PREFIX/lib" -name '*.dylib' -type f)
-    ( x86_env; pkg-config --exists gnutls freetype2 sdl2 ); rc=$?
-    assert_eq 0 "$rc" "pkg-config finds gnutls freetype2 sdl2 in the prefix"
+    ( x86_env; pkg-config --exists gnutls freetype2 sdl2 libusb-1.0 ); rc=$?
+    assert_eq 0 "$rc" "pkg-config finds gnutls freetype2 sdl2 libusb-1.0 in the prefix"
     start=$(date +%s)
     out=$("$TESTS_DIR/../deps/build-deps.sh" 2>&1)
     assert_eq 1 "$([ $(( $(date +%s) - start )) -lt 10 ] && echo 1)" "cached rerun takes under 10 s"
-    assert_eq 8 "$(echo "$out" | grep -c 'up to date')" "all 8 dependencies up to date on rerun"
+    assert_eq 9 "$(echo "$out" | grep -c 'up to date')" "all 9 dependencies up to date on rerun"
 fi
 
 finish_tests

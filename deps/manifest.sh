@@ -3,7 +3,7 @@
 # To bump one: change VERSION and URL, then put the new `shasum -a 256` in SHA256.
 # shellcheck disable=SC2034
 
-DEPS_ORDER="libpng gmp nettle libtasn1 gnutls freetype sdl2 moltenvk"
+DEPS_ORDER="libpng gmp nettle libtasn1 gnutls freetype sdl2 libusb moltenvk"
 
 LIBPNG_VERSION=1.6.59
 LIBPNG_URL="https://download.sourceforge.net/libpng/libpng-$LIBPNG_VERSION.tar.xz"
@@ -32,6 +32,10 @@ FREETYPE_SHA256=93cd47eb719c325107f2d3cf087d06299e944c3b48a40b55537302304dea1dd5
 SDL2_VERSION=2.32.10
 SDL2_URL="https://github.com/libsdl-org/SDL/releases/download/release-$SDL2_VERSION/SDL2-$SDL2_VERSION.tar.gz"
 SDL2_SHA256=5f5993c530f084535c65a6879e9b26ad441169b3e25d789d83287040a9ca5165
+
+LIBUSB_VERSION=1.0.30
+LIBUSB_URL="https://github.com/libusb/libusb/releases/download/v$LIBUSB_VERSION/libusb-$LIBUSB_VERSION.tar.bz2"
+LIBUSB_SHA256=fea36f34f9156400209595e300840767ab1a385ede1dc7ee893015aea9c6dbaf
 
 MOLTENVK_VERSION=1.4.2
 MOLTENVK_URL="https://github.com/KhronosGroup/MoltenVK/releases/download/v$MOLTENVK_VERSION/MoltenVK-macos.tar"

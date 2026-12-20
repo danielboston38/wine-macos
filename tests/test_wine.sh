@@ -25,15 +25,23 @@ err=$( (check_wine_config "$TESTS_DIR/fixtures/config_system_vulkan.h") 2>&1 ); 
 assert_eq 1 "$rc" "config.h with a system Vulkan loader fails"
 assert_contains "$err" "MoltenVK" "wrong Vulkan library named"
 
+# check_wine_usb
+( check_wine_usb "$TESTS_DIR/fixtures/config_usb_ok.log" ) 2>/dev/null; rc=$?
+assert_eq 0 "$rc" "config.log with libusb passes"
+err=$( (check_wine_usb "$TESTS_DIR/fixtures/config_usb_missing.log") 2>&1 ); rc=$?
+assert_eq 1 "$rc" "config.log without libusb fails"
+assert_contains "$err" "libusb" "missing libusb named"
+
 # configure_wine forces the bundled MoltenVK over a system Vulkan loader
 TMP_ARGS=$(mktemp -d)
 run_x86() { printf '%s\n' "$@" > "$TMP_ARGS/args"; }
 check_wine_config() { :; }
+check_wine_usb() { :; }
 mkdir -p "$TMP_ARGS/build"
 ( configure_wine "$TMP_ARGS/src" "$TMP_ARGS/build" "$TMP_ARGS/stage" ) 2>/dev/null
 assert_eq 1 "$(grep -cx 'ac_cv_lib_soname_vulkan=' "$TMP_ARGS/args")" "configure skips the system Vulkan loader"
 rm -rf "$TMP_ARGS"
-unset -f run_x86 check_wine_config
+unset -f run_x86 check_wine_config check_wine_usb
 # shellcheck source=scripts/build-wine.sh
 . "$TESTS_DIR/../scripts/build-wine.sh"
 
@@ -42,6 +50,7 @@ TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 run_x86() { echo "configure-ran" >> "$TMP/calls"; }
 check_wine_config() { :; }
+check_wine_usb() { :; }
 mkdir -p "$TMP/build"
 ( configure_wine "$TMP/src" "$TMP/build" "$TMP/stage" ) 2>/dev/null
 assert_eq 1 "$(grep -c configure-ran "$TMP/calls" 2>/dev/null)" "configure runs in a fresh build dir"
@@ -51,7 +60,7 @@ assert_eq 1 "$(grep -c configure-ran "$TMP/calls")" "configure is skipped when c
 echo stale > "$TMP/build/deps-manifest.sha256"
 ( configure_wine "$TMP/src" "$TMP/build" "$TMP/stage" ) 2>/dev/null
 assert_eq 2 "$(grep -c configure-ran "$TMP/calls")" "configure reruns when deps/manifest.sh changed"
-unset -f run_x86 check_wine_config
+unset -f run_x86 check_wine_config check_wine_usb
 # shellcheck source=scripts/build-wine.sh
 . "$TESTS_DIR/../scripts/build-wine.sh"
 
