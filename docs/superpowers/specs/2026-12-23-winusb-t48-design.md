@@ -1,6 +1,6 @@
 # WinUSB Support Design (XGecu T48)
 
-**Status:** Draft, waiting for Mark's review
+**Status:** Approved
 **Date:** 2026-12-23
 **Branch:** `libusb-support`
 
@@ -147,8 +147,11 @@ loaded into Wine's driver process. The user does not install the vendor's driver
 | 7 | The vendor program shows the T48 as connected | yes | Goal, part 1 |
 | 8 | The vendor program reads a chip; compare with a `minipro` read of the same chip | yes | Goal, part 2 |
 
-Run test 4 once before the claim fix. This shows whether the missing claim is really a fault on
-macOS, which is so far only suspected.
+The missing claim is a confirmed fault: libusb's macOS code (`ep_to_pipeRef` in `darwin_usb.c`)
+only finds endpoints on claimed interfaces, so a transfer fails with `LIBUSB_ERROR_NOT_FOUND`.
+
+Before the T48 is plugged in, the same test program runs against a fake libusb that imitates a T48.
+This covers driver matching, timeouts, abort and unplug without hardware.
 
 The test program is 32-bit and 64-bit. It lives in `tests/`, so it can be run again after a Wine
 update. It only reads and does the handshake.
