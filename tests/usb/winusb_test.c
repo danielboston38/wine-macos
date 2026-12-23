@@ -238,6 +238,17 @@ static void test_loopback(void)
     close_device();
 }
 
+static void test_write_const(void)
+{
+    static const BYTE out[16] = {1, 2, 3, 4, 5, 6, 7, 8};
+    BYTE in[16];
+
+    open_device();
+    write_pipe(0x02, out, sizeof(out));
+    check(read_pipe(0x82, in, sizeof(in)) == sizeof(in) && !memcmp(in, out, sizeof(in)));
+    close_device();
+}
+
 static void test_overlapped(void)
 {
     BYTE out[200], in[256] = {0};
@@ -454,7 +465,7 @@ static void test_crash(void)
 static const struct { const char *name; void (*func)(void); } cases[] =
 {
 #define X(name) {#name, test_##name}
-    X(find), X(open_close), X(busy), X(handshake), X(loopback), X(overlapped), X(short_read_keep),
+    X(find), X(open_close), X(busy), X(handshake), X(loopback), X(write_const), X(overlapped), X(short_read_keep),
     X(short_read_flush), X(flush_pipe), X(bad_pipe), X(bad_policy), X(timeout), X(timeout_other_pipe),
     X(abort), X(abort_sync), X(unplug), X(crash),
 #undef X

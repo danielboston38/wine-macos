@@ -2,7 +2,8 @@
 # USB_IT=1: run the WinUSB tests in a copy of the built app whose libusb is
 #           replaced by a fake one with a virtual XGecu T48.
 # USB_HW=1: run the harmless ones against a real T48, with the real libusb.
-# USB_CASES="find ..." limits which cases run.
+# USB_CASES="find ..." limits which cases run, USB_ARCHS="i686" the programs.
+# Each run has its own app copy and prefix, so runs can go in parallel.
 set -uo pipefail
 TESTS_DIR="$(cd "$(dirname "$0")" && pwd -P)"
 # shellcheck source=tests/assert.sh
@@ -11,7 +12,7 @@ TESTS_DIR="$(cd "$(dirname "$0")" && pwd -P)"
 . "$TESTS_DIR/../scripts/lib.sh"
 
 APP="$TESTS_DIR/../dist/Wine-11.22.app"
-FAKE_CASES="find open_close busy handshake loopback overlapped short_read_keep short_read_flush
+FAKE_CASES="find open_close busy handshake loopback write_const overlapped short_read_keep short_read_flush
     flush_pipe bad_pipe bad_policy timeout timeout_other_pipe abort abort_sync unplug crash"
 HW_CASES="find open_close handshake timeout abort"
 
@@ -46,7 +47,7 @@ run_case() {
 }
 
 if [ "${USB_IT:-}" = 1 ] || [ "${USB_HW:-}" = 1 ]; then
-    for arch in i686 x86_64; do
+    for arch in ${USB_ARCHS:-i686 x86_64}; do
         "$arch-w64-mingw32-gcc" -Wall -Werror -O1 -o "$TMP/winusb_test-$arch.exe" \
             "$TESTS_DIR/usb/winusb_test.c" -lwinusb -lsetupapi || { echo "FAIL - build winusb_test"; exit 1; }
     done
@@ -61,7 +62,7 @@ if [ "${USB_IT:-}" = 1 ] || [ "${USB_HW:-}" = 1 ]; then
     fi
     export WINEPREFIX="$TMP/prefix" WINEDLLOVERRIDES="mscoree,mshtml=" WINEDEBUG="${WINEDEBUG:--all}"
     "$TMP/Wine.app/Contents/MacOS/wine" wineboot -i >/dev/null 2>"$TMP/wine.log"
-    for arch in i686 x86_64; do
+    for arch in ${USB_ARCHS:-i686 x86_64}; do
         for c in ${USB_CASES:-$cases}; do run_case "$arch" "$c"; done
     done
     [ -z "${USB_LOG:-}" ] || cp "$TMP/wine.log" "$USB_LOG"
