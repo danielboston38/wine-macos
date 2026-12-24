@@ -91,6 +91,18 @@ printf 'changed\n' >> "$TMP_P/patches/0002-c.patch"
 err=$( (apply_patches "$TMP_P/src" "$TMP_P/patches") 2>&1 ); rc=$?
 assert_eq 1 "$rc" "apply_patches refuses when the patches changed since they were applied"
 assert_contains "$err" "changed" "says the patches changed"
+# the reset command it prints must also undo a patch that creates a file
+git -C "$TMP_P/src" checkout -q -- . && rm "$TMP_P/src/.git/wine-macos-patches"
+mkdir "$TMP_P/create"
+printf 'new\n' > "$TMP_P/src/new"
+git -C "$TMP_P/src" add new && git -C "$TMP_P/src" diff --cached > "$TMP_P/create/0001-new.patch"
+git -C "$TMP_P/src" rm -qf new
+( apply_patches "$TMP_P/src" "$TMP_P/create" ) 2>/dev/null
+printf '\n' >> "$TMP_P/create/0001-new.patch"
+err=$( (apply_patches "$TMP_P/src" "$TMP_P/create") 2>&1 )
+bash -c "${err##*reset it first: }" >/dev/null 2>&1
+err=$( (apply_patches "$TMP_P/src" "$TMP_P/create") 2>&1 ); rc=$?
+assert_eq "0" "$rc" "the printed reset command undoes a patch that creates a file"
 rm -rf "$TMP_P"
 
 # integration: real Wine build (slow)
@@ -103,6 +115,8 @@ if [ "${WINE_IT:-}" = 1 ]; then
     assert_eq x86_64 "$(lipo -archs "$stage/bin/wine")" "bin/wine is x86_64"
     assert_file "$stage/lib/wine/i386-windows/kernel32.dll"
     assert_file "$stage/lib/wine/x86_64-windows/kernel32.dll"
+    assert_file "$stage/lib/wine/x86_64-windows/winusb.sys"
+    assert_file "$stage/lib/wine/i386-windows/winusb.dll"
     assert_eq 0 "$(find "$stage" -name '*.a' | wc -l | tr -d ' ')" "no import libraries installed"
     assert_eq 1 "$([ ! -e "$stage/include" ] && echo 1)" "no headers installed"
     assert_eq wine-11.22 "$(DYLD_FALLBACK_LIBRARY_PATH="$DEPS_PREFIX/lib" "$stage/bin/wine" --version)" "wine --version"

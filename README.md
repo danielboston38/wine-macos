@@ -130,6 +130,20 @@ The script downloads a pinned release, checks its checksum, copies the DLLs into
 and sets the DLL overrides. Leave out `WINE=` if `wine` is on your PATH. To go back to Wine's
 own Direct3D, delete the `d3d11` and `d3d10core` overrides in `winecfg` (Libraries tab).
 
+## USB devices
+
+Programs that use Microsoft's WinUSB can talk to their device through the bundled libusb.
+Wine knows one such device so far: the XGecu T48 chip programmer. To add
+another, add its hardware ID and interface GUID to `winusb.inf` in patch `0006`.
+
+- Do not install the vendor's own USB driver. Wine sets up its driver in
+  each new prefix.
+- Devices that a macOS driver already uses (such as keyboards, disks and most serial adapters)
+  do not work this way.
+- Wine claims the device only while a Windows program has it open.
+- Bulk transfers work. Interrupt transfers are untested. Isochronous transfers, alternate
+  settings and the less common WinUSB functions are not supported.
+
 ## Patches
 
 The build applies every `patches/*.patch` to the Wine source, in name order, before it
@@ -150,6 +164,10 @@ compiles. Remove a patch when the Wine release you build includes it.
 - `0005-winemac-...`: exports `macdrv_functions` from `winemac.so` (and
   `use_window_client_surface` from `win32u.so`) so DXMT's `winemetal.so` can create and track
   `WineMetalView` / `CAMetalLayer` views on Wine 11's `client_surface` windowing model.
+- `0006-winusb-...`: adds a WinUSB driver (`winusb.sys`), implements the main `winusb.dll`
+  functions, and fixes `wineusb.sys` so that it claims devices and can cancel single
+  transfers. Without it, programs that use WinUSB cannot talk to their device. See
+  [USB devices](#usb-devices).
 
 If you change the patches after a build, reset the Wine source first. The build stops
 and prints the command to do this.
@@ -161,6 +179,7 @@ tests/run.sh                        # fast unit tests
 DEPS_IT=1   tests/run.sh deps       # build the dependencies and check them
 WINE_IT=1   tests/run.sh wine       # build Wine and check it
 BUNDLE_IT=1 tests/run.sh bundle     # assemble the app and check it
+USB_IT=1    tests/run.sh usb        # test WinUSB in the built app, with a simulated T48
 E2E=1       tests/run.sh e2e        # full build, then run 64- and 32-bit programs
 ```
 

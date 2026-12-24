@@ -76,7 +76,7 @@ apply_patches() {
     sum=$(cat "${patches[@]}" | shasum -a 256)
     if [ -e "$stamp" ]; then
         [ "$(cat "$stamp")" = "$sum" ] && return 0
-        die "patches in $dir changed since they were applied to $src; reset it first: git -C \"$src\" checkout -- . && rm \"$stamp\""
+        die "patches in $dir changed since they were applied to $src; reset it first: git -C \"$src\" checkout -- . && git -C \"$src\" clean -fd && rm \"$stamp\""
     fi
     for patch in "${patches[@]}"; do
         log "applying $(basename "$patch")"
