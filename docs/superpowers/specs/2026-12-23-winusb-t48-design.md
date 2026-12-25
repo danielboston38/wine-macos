@@ -160,7 +160,8 @@ Results, 2026-12-24 (T48 firmware 00.1.39):
 | 7 | Pass. |
 | 8 | Pass. A W27C512 holding 64 KB of random data: three reads with the vendor program and three with `minipro` all equal the original file. |
 
-Writing, erasing and firmware updates through Wine are untested.
+Also tested once: erasing a W27C512 and writing a 16 KB ROM to it. A native `minipro` read shows the ROM,
+and `FF` in the rest of the chip. Firmware updates through Wine are untested.
 
 The missing claim is a confirmed fault: libusb's macOS code (`ep_to_pipeRef` in `darwin_usb.c`)
 only finds endpoints on claimed interfaces, so a transfer fails with `LIBUSB_ERROR_NOT_FOUND`.
