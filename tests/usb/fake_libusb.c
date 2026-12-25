@@ -5,12 +5,14 @@
  *
  *   write to 01        queues a 64-byte packet on 81 whose byte 6 is 7
  *   write to 02        queues the same data on 82, in 64-byte packets
+ *   write SHORT to 03  only three bytes are sent, without an error
  *   write UNPLUG to 03 the device leaves, and returns one second later
  *   read 83            never completes until it is cancelled
  *
  * Like the real library on macOS, a transfer on an unclaimed interface is
  * refused, a packet that does not fit the buffer is lost with an overflow, and
- * callbacks run only inside libusb_handle_events().
+ * callbacks run only inside libusb_handle_events(). A cancelled transfer ends
+ * some time after libusb_cancel_transfer() returns.
  *
  * $FAKE_USB_LOG names a file that gets one line per open, close, claim and
  * release. While "$FAKE_USB_LOG.busy" exists, claims fail. */
@@ -323,6 +325,7 @@ int LIBUSB_CALL libusb_handle_events(libusb_context *ctx)
         struct libusb_transfer *transfer = finished[i];
         uint8_t flags = transfer->flags;
 
+        if (transfer->status == LIBUSB_TRANSFER_CANCELLED) usleep(200000);
         transfer->callback(transfer);
         if (flags & LIBUSB_TRANSFER_FREE_TRANSFER) libusb_free_transfer(transfer);
     }
@@ -451,6 +454,7 @@ int LIBUSB_CALL libusb_submit_transfer(struct libusb_transfer *transfer)
     else
     {
         transfer->actual_length = transfer->length;
+        if (transfer->length == 5 && !memcmp(transfer->buffer, "SHORT", 5)) transfer->actual_length = 3;
         finish(transfer, LIBUSB_TRANSFER_COMPLETED);
         device_write(transfer->endpoint, transfer->buffer, transfer->length);
         feed_reads();

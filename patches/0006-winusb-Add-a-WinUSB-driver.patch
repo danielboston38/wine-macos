@@ -23,7 +23,7 @@ request that has already ended.
  dlls/wineusb.sys/unixlib.h     |  12 +-
  dlls/wineusb.sys/wineusb.c     | 180 ++++++---
  dlls/winusb.sys/Makefile.in    |   7 +
- dlls/winusb.sys/winusb.c       | 860 +++++++++++++++++++++++++++++++++++++++++
+ dlls/winusb.sys/winusb.c       | 878 +++++++++++++++++++++++++++++++++++++++++
  dlls/winusb.sys/winusb.inf     |  32 ++
  dlls/winusb.sys/winusb.rc      |  22 ++
  dlls/winusb.sys/winusb_ioctl.h |  52 +++
@@ -34,7 +34,7 @@ request that has already ended.
  include/winusb.h               |   6 +
  include/winusbio.h             |  34 ++
  loader/wine.inf.in             |   1 +
- 17 files changed, 1482 insertions(+), 211 deletions(-)
+ 17 files changed, 1500 insertions(+), 211 deletions(-)
 
 diff --git a/configure b/configure
 index e5f72d77301..5d87403d223 100755
@@ -846,10 +846,10 @@ index 00000000000..d0323f10c0c
 +	winusb.rc
 diff --git a/dlls/winusb.sys/winusb.c b/dlls/winusb.sys/winusb.c
 new file mode 100644
-index 00000000000..214ad78c1fa
+index 00000000000..e55bdcd8156
 --- /dev/null
 +++ b/dlls/winusb.sys/winusb.c
-@@ -0,0 +1,860 @@
+@@ -0,0 +1,878 @@
 +/*
 + * WinUSB function driver
 + *
@@ -891,7 +891,7 @@ index 00000000000..214ad78c1fa
 +
 +WINE_DEFAULT_DEBUG_CHANNEL(winusb);
 +
-+/* Protects the open count, the pipe states and the requests. Never held while
++/* Protects the pipe states and the requests. Never held while
 + * calling another driver or completing an IRP. */
 +static CRITICAL_SECTION winusb_cs;
 +static CRITICAL_SECTION_DEBUG winusb_cs_debug =
@@ -929,9 +929,9 @@ index 00000000000..214ad78c1fa
 +    unsigned int interface_count;
 +
 +    BOOL removed;
-+    unsigned int open_count;
++    BOOL opened;
 +
-+    /* valid while open_count is not 0 */
++    /* valid while the device is open */
 +    struct winusb_pipe *pipes;
 +    unsigned int pipe_count;
 +
@@ -946,6 +946,8 @@ index 00000000000..214ad78c1fa
 +    LONG refcount;
 +    struct winusb_pipe *pipe;
 +    BOOL queued;
++
++    KEVENT completed; /* set when the program has the result */
 +
 +    IRP *irp;   /* from the program */
 +    BYTE *data; /* of the program */
@@ -1132,6 +1134,7 @@ index 00000000000..214ad78c1fa
 +    irp->IoStatus.Status = status;
 +    irp->IoStatus.Information = size;
 +    IoCompleteRequest(irp, IO_NO_INCREMENT);
++    KeSetEvent(&request->completed, IO_NO_INCREMENT, FALSE);
 +    release_request(request);
 +}
 +
@@ -1206,6 +1209,11 @@ index 00000000000..214ad78c1fa
 +
 +    if (!(status = get_request_status(request)))
 +        size = request->urb.TransferBufferLength;
++    if (!status && !request->buffer && size != request->size)
++    {
++        WARN("Only %lu of %lu bytes were written.\n", size, request->size);
++        status = STATUS_UNSUCCESSFUL;
++    }
 +
 +    EnterCriticalSection(&winusb_cs);
 +    if (request->buffer && size)
@@ -1315,7 +1323,9 @@ index 00000000000..214ad78c1fa
 +    }
 +}
 +
-+/* Stop all requests of a pipe. */
++/* Stop all requests of a pipe, and wait until the program has the results. It
++ * may free its buffers after that. The caller holds config_cs, so that no new
++ * requests are queued. */
 +static void abort_pipe(struct winusb_pipe *pipe)
 +{
 +    struct request *request;
@@ -1333,6 +1343,7 @@ index 00000000000..214ad78c1fa
 +    if (request)
 +    {
 +        IoCancelIrp(request->lower_irp);
++        KeWaitForSingleObject(&request->completed, Executive, KernelMode, FALSE, NULL);
 +        release_request(request);
 +    }
 +    while (!list_empty(&queue))
@@ -1442,13 +1453,15 @@ index 00000000000..214ad78c1fa
 +    EnterCriticalSection(&config_cs);
 +    if (device->removed)
 +        status = STATUS_DEVICE_NOT_CONNECTED;
-+    else if (!device->open_count && (status = configure_device(device)))
++    else if (device->opened) /* programs would get each other's data */
++        status = STATUS_ACCESS_DENIED;
++    else if ((status = configure_device(device)))
 +    {
 +        WARN("Failed to configure the device, status %#lx.\n", status);
 +        unconfigure_device(device);
 +    }
 +    else
-+        ++device->open_count;
++        device->opened = TRUE;
 +    /* Wine also closes files that failed to open; see driver_close() */
 +    file->FsContext = status ? NULL : device;
 +    LeaveCriticalSection(&config_cs);
@@ -1464,11 +1477,15 @@ index 00000000000..214ad78c1fa
 +    TRACE("device %p, irp %p.\n", device, irp);
 +
 +    EnterCriticalSection(&config_cs);
-+    if (file->FsContext && !--device->open_count && !device->removed)
++    if (file->FsContext)
 +    {
-+        abort_device(device);
-+        unconfigure_device(device);
-+        free_pipes(device);
++        if (!device->removed)
++        {
++            abort_device(device);
++            unconfigure_device(device);
++            free_pipes(device);
++        }
++        device->opened = FALSE;
 +    }
 +    LeaveCriticalSection(&config_cs);
 +
@@ -1494,6 +1511,7 @@ index 00000000000..214ad78c1fa
 +
 +    if (!(request = calloc(1, sizeof(*request)))) return complete_irp(irp, STATUS_NO_MEMORY);
 +    request->refcount = 2; /* one for the pipe, one for this function */
++    KeInitializeEvent(&request->completed, NotificationEvent, FALSE);
 +    request->pipe = pipe;
 +    request->irp = irp;
 +    request->size = size;

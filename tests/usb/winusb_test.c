@@ -210,6 +210,29 @@ static void test_busy(void)
     close_device();
 }
 
+static void test_exclusive(void)
+{
+    HANDLE second;
+
+    open_device();
+    second = CreateFileA(device_path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, NULL);
+    check(second == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED);
+    check(try_handshake());
+    close_device();
+    open_device();
+    close_device();
+}
+
+static void test_short_write(void)
+{
+    ULONG done;
+
+    open_device();
+    check(!WinUsb_WritePipe(usb, 0x03, (void *)"SHORT", 5, &done, NULL));
+    close_device();
+}
+
 static void test_handshake(void)
 {
     open_device();
@@ -379,6 +402,9 @@ static void test_abort(void)
     start_read(pipe, data2, sizeof(data2), &queued);
     Sleep(200);
     check(WinUsb_AbortPipe(usb, pipe));
+    /* the program may free the buffer and the OVERLAPPED now */
+    check(HasOverlappedIoCompleted(&read));
+    check(HasOverlappedIoCompleted(&queued));
     check(!WaitForSingleObject(read.hEvent, 2000));
     check(!GetOverlappedResult(device, &read, &done, FALSE) && GetLastError() == ERROR_OPERATION_ABORTED);
     check(!WaitForSingleObject(queued.hEvent, 2000));
@@ -465,7 +491,7 @@ static void test_crash(void)
 static const struct { const char *name; void (*func)(void); } cases[] =
 {
 #define X(name) {#name, test_##name}
-    X(find), X(open_close), X(busy), X(handshake), X(loopback), X(write_const), X(overlapped), X(short_read_keep),
+    X(find), X(open_close), X(busy), X(exclusive), X(short_write), X(handshake), X(loopback), X(write_const), X(overlapped), X(short_read_keep),
     X(short_read_flush), X(flush_pipe), X(bad_pipe), X(bad_policy), X(timeout), X(timeout_other_pipe),
     X(abort), X(abort_sync), X(unplug), X(crash),
 #undef X

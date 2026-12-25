@@ -12,9 +12,9 @@ TESTS_DIR="$(cd "$(dirname "$0")" && pwd -P)"
 . "$TESTS_DIR/../scripts/lib.sh"
 
 APP="$TESTS_DIR/../dist/Wine-11.22.app"
-FAKE_CASES="find open_close busy handshake loopback write_const overlapped short_read_keep short_read_flush
+FAKE_CASES="find open_close busy exclusive short_write handshake loopback write_const overlapped short_read_keep short_read_flush
     flush_pipe bad_pipe bad_policy timeout timeout_other_pipe abort abort_sync unplug crash"
-HW_CASES="find open_close handshake timeout abort"
+HW_CASES="find open_close exclusive handshake timeout abort"
 
 TMP=$(mktemp -d)
 TMP=$(cd "$TMP" && pwd -P)

@@ -14,7 +14,7 @@ function in its `winusb.dll` is a stub. Many other vendor-specific USB devices u
 real implementation is useful beyond this one device.
 
 `minipro` already drives the T48 natively. This work is for Wine, not because the
-T48 is unusable today. It is the reference when a result looks wrong.
+T48 is unusable today. `minipro` is the reference when a result looks wrong.
 
 ## Goals, Non-Goals & Anti-Goals
 
@@ -89,8 +89,8 @@ macOS
 
 - **Start:** read the device and configuration descriptors. Read `DeviceInterfaceGUIDs` from the
   device's registry key, then register and enable each interface.
-- **Open and close:** the first open selects the configuration, which claims the interface. The
-  last close deselects it. Between runs the T48 is free for `minipro` and the Mac app.
+- **Open and close:** opening selects the configuration, which claims the interface. Closing
+  deselects it. Only one program can have the device open, as with WinUSB on Windows. Between runs the T48 is free for `minipro` and the Mac app.
 - **Transfers:** one private ioctl each for read, write, abort, flush and set-policy. Read and write
   use direct I/O, so the DLL makes no copy that must outlive an async call. The request header holds
   only fixed-size integers, so 32-bit and 64-bit programs send the same bytes.
@@ -158,7 +158,7 @@ Results, 2026-12-24 (T48 firmware 00.1.39):
 | 5 | Pass for a timeout and an overlapped abort. The synchronous abort ran on the fake T48 only. |
 | 6 | Pass with the vendor program open and idle. Unplugging during a pending read ran on the fake T48 only. |
 | 7 | Pass. |
-| 8 | Pass. A W27C512 holding 64 KB of random data: three the vendor program reads and three `minipro` reads all equal the original file. |
+| 8 | Pass. A W27C512 holding 64 KB of random data: three reads with the vendor program and three with `minipro` all equal the original file. |
 
 Writing, erasing and firmware updates through Wine are untested.
 
