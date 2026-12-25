@@ -147,6 +147,21 @@ loaded into Wine's driver process. The user does not install the vendor's driver
 | 7 | The vendor program shows the T48 as connected | yes | Goal, part 1 |
 | 8 | The vendor program reads a chip; compare with a `minipro` read of the same chip | yes | Goal, part 2 |
 
+Results, 2026-12-24 (T48 firmware 00.1.39):
+
+| # | Result |
+|---|---|
+| 1 | Pass. |
+| 2 | Pass. Seen by unplugging the T48 while the vendor program was open, not by starting without it. |
+| 3 | Pass, also while Wine is running and no Windows program has the T48 open. |
+| 4 | Pass, 32-bit and 64-bit. |
+| 5 | Pass for a timeout and an overlapped abort. The synchronous abort ran on the fake T48 only. |
+| 6 | Pass with the vendor program open and idle. Unplugging during a pending read ran on the fake T48 only. |
+| 7 | Pass. |
+| 8 | Pass. A W27C512 holding 64 KB of random data: three the vendor program reads and three `minipro` reads all equal the original file. |
+
+Writing, erasing and firmware updates through Wine are untested.
+
 The missing claim is a confirmed fault: libusb's macOS code (`ep_to_pipeRef` in `darwin_usb.c`)
 only finds endpoints on claimed interfaces, so a transfer fails with `LIBUSB_ERROR_NOT_FOUND`.
 
