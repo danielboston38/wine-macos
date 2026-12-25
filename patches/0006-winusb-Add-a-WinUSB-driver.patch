@@ -1,0 +1,2159 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mark Dymek <mark@dymek.me>
+Date: Thu, 24 Dec 2026 12:00:00 -0500
+Subject: [PATCH] winusb: Add a WinUSB driver.
+
+Wine has no winusb.sys, and winusb.dll is only stubs, so programs that use
+WinUSB cannot find or use their device. Add winusb.sys, a function driver on
+top of wineusb.sys that publishes the device interfaces and handles pipes,
+timeouts and read buffering. Implement Initialize, Free, SetPipePolicy,
+FlushPipe, AbortPipe, ReadPipe and WritePipe in winusb.dll. The INF names the
+XGecu T48 programmer.
+
+wineusb.sys needed fixes for this. It never claimed the interface, and
+libusb on macOS finds the endpoints of claimed interfaces only. A failed
+submit left the request pending forever, an abort of one pipe cancelled the
+transfers of all pipes, and a single request could not be cancelled. A
+transfer now owns its buffer, so a late libusb callback cannot write to a
+request that has already ended.
+---
+ configure                      |   2 +
+ configure.ac                   |   1 +
+ dlls/wineusb.sys/unixlib.c     | 315 ++++++++-------
+ dlls/wineusb.sys/unixlib.h     |  12 +-
+ dlls/wineusb.sys/wineusb.c     | 180 ++++++---
+ dlls/winusb.sys/Makefile.in    |   7 +
+ dlls/winusb.sys/winusb.c       | 878 +++++++++++++++++++++++++++++++++++++++++
+ dlls/winusb.sys/winusb.inf     |  32 ++
+ dlls/winusb.sys/winusb.rc      |  22 ++
+ dlls/winusb.sys/winusb_ioctl.h |  52 +++
+ dlls/winusb/main.c             | 154 +++++++-
+ dlls/winusb/winusb.spec        |  12 +-
+ include/Makefile.in            |   1 +
+ include/ddk/usb100.h           |   2 +
+ include/winusb.h               |   6 +
+ include/winusbio.h             |  34 ++
+ loader/wine.inf.in             |   1 +
+ 17 files changed, 1500 insertions(+), 211 deletions(-)
+
+diff --git a/configure b/configure
+index e5f72d77301..5d87403d223 100755
+--- a/configure
++++ b/configure
+@@ -1652,6 +1652,7 @@ enable_wintab32
+ enable_wintrust
+ enable_wintypes
+ enable_winusb
++enable_winusb_sys
+ enable_wkscli
+ enable_wlanapi
+ enable_wlanui
+@@ -22933,6 +22934,7 @@ wine_fn_config_makefile dlls/wintrust/tests enable_tests
+ wine_fn_config_makefile dlls/wintypes enable_wintypes
+ wine_fn_config_makefile dlls/wintypes/tests enable_tests
+ wine_fn_config_makefile dlls/winusb enable_winusb
++wine_fn_config_makefile dlls/winusb.sys enable_winusb_sys
+ wine_fn_config_makefile dlls/wkscli enable_wkscli
+ wine_fn_config_makefile dlls/wlanapi enable_wlanapi
+ wine_fn_config_makefile dlls/wlanapi/tests enable_tests
+diff --git a/configure.ac b/configure.ac
+index afcdd85a5d4..6eb46f5f838 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -3372,6 +3372,7 @@ WINE_CONFIG_MAKEFILE(dlls/wintrust/tests)
+ WINE_CONFIG_MAKEFILE(dlls/wintypes)
+ WINE_CONFIG_MAKEFILE(dlls/wintypes/tests)
+ WINE_CONFIG_MAKEFILE(dlls/winusb)
++WINE_CONFIG_MAKEFILE(dlls/winusb.sys)
+ WINE_CONFIG_MAKEFILE(dlls/wkscli)
+ WINE_CONFIG_MAKEFILE(dlls/wlanapi)
+ WINE_CONFIG_MAKEFILE(dlls/wlanapi/tests)
+diff --git a/dlls/wineusb.sys/unixlib.c b/dlls/wineusb.sys/unixlib.c
+index 1d6c6460b37..e0852187a45 100644
+--- a/dlls/wineusb.sys/unixlib.c
++++ b/dlls/wineusb.sys/unixlib.c
+@@ -46,6 +46,7 @@ struct unix_device
+     libusb_device_handle *handle;
+     struct unix_device *parent;
+     unsigned int refcount;
++    int claimed_interface; /* -1 if none */
+ };
+ 
+ static libusb_hotplug_callback_handle hotplug_cb_handle;
+@@ -128,6 +129,7 @@ static void add_usb_device(libusb_device *libusb_device)
+         return;
+     }
+     unix_device->refcount = 1;
++    unix_device->claimed_interface = -1;
+ 
+     pthread_mutex_lock(&device_mutex);
+     list_add_tail(&device_list, &unix_device->entry);
+@@ -196,6 +198,7 @@ static void add_usb_device(libusb_device *libusb_device)
+ 
+                 ++unix_device->refcount;
+                 unix_iface->refcount = 1;
++                unix_iface->claimed_interface = -1;
+                 unix_iface->handle = unix_device->handle;
+                 unix_iface->parent = unix_device;
+                 pthread_mutex_lock(&device_mutex);
+@@ -326,60 +329,139 @@ static NTSTATUS usbd_status_from_libusb(enum libusb_transfer_status status)
+     }
+ }
+ 
+-struct transfer_ctx
++static void release_interface(struct unix_device *device)
+ {
+-    IRP *irp;
+-    void *transfer_buffer;
+-};
++    int ret;
++
++    if (device->claimed_interface == -1) return;
++    if ((ret = libusb_release_interface(device->handle, device->claimed_interface)) < 0)
++        WARN("Failed to release interface %d: %s\n", device->claimed_interface, libusb_strerror(ret));
++    device->claimed_interface = -1;
++}
++
++static void decref_device(struct unix_device *device)
++{
++    pthread_mutex_lock(&device_mutex);
++
++    if (--device->refcount)
++    {
++        pthread_mutex_unlock(&device_mutex);
++        return;
++    }
++
++    list_remove(&device->entry);
+ 
++    pthread_mutex_unlock(&device_mutex);
++
++    release_interface(device);
++    if (device->parent)
++        decref_device(device->parent);
++    else
++        libusb_close(device->handle);
++    free(device);
++}
++
++/* A transfer owns its buffer and a reference to its device, and never touches
++ * the IRP that it was made for. The IRP can go away first, if the device is
++ * removed. */
+ static void LIBUSB_CALL transfer_cb(struct libusb_transfer *transfer)
+ {
+-    struct transfer_ctx *transfer_ctx = transfer->user_data;
+-    IRP *irp = transfer_ctx->irp;
+-    URB *urb = IoGetCurrentIrpStackLocation(irp)->Parameters.Others.Argument1;
+-    unsigned char *transfer_buffer = transfer_ctx->transfer_buffer;
+     struct usb_event event;
+ 
+-    TRACE("Completing IRP %p, status %#x.\n", irp, transfer->status);
++    TRACE("Transfer %p completed, status %#x.\n", transfer, transfer->status);
+ 
+-    free(transfer_ctx);
+-    urb->UrbHeader.Status = usbd_status_from_libusb(transfer->status);
++    event.type = USB_EVENT_TRANSFER_COMPLETE;
++    event.u.completed_transfer = transfer;
++    queue_event(&event);
++}
+ 
+-    if (transfer->status == LIBUSB_TRANSFER_COMPLETED)
++static struct libusb_transfer *alloc_transfer(size_t size)
++{
++    struct libusb_transfer *transfer;
++
++    if (!(transfer = libusb_alloc_transfer(0))) return NULL;
++    /* do not depend on what malloc() does for an empty transfer */
++    if (!(transfer->buffer = malloc(max(size, 1))))
+     {
+-        switch (urb->UrbHeader.Function)
+-        {
+-            case URB_FUNCTION_BULK_OR_INTERRUPT_TRANSFER:
+-                urb->UrbBulkOrInterruptTransfer.TransferBufferLength = transfer->actual_length;
+-                break;
++        libusb_free_transfer(transfer);
++        return NULL;
++    }
++    transfer->flags = LIBUSB_TRANSFER_FREE_BUFFER;
++    return transfer;
++}
+ 
+-            case URB_FUNCTION_GET_DESCRIPTOR_FROM_DEVICE:
+-            {
+-                struct _URB_CONTROL_DESCRIPTOR_REQUEST *req = &urb->UrbControlDescriptorRequest;
+-                req->TransferBufferLength = transfer->actual_length;
+-                memcpy(transfer_buffer, libusb_control_transfer_get_data(transfer), transfer->actual_length);
+-                break;
+-            }
++static NTSTATUS submit_transfer(struct unix_device *device, IRP *irp, struct libusb_transfer *transfer)
++{
++    URB *urb = IoGetCurrentIrpStackLocation(irp)->Parameters.Others.Argument1;
++    int ret;
++
++    pthread_mutex_lock(&device_mutex);
++    ++device->refcount;
++    pthread_mutex_unlock(&device_mutex);
++
++    irp->Tail.Overlay.DriverContext[0] = transfer;
++    if (!(ret = libusb_submit_transfer(transfer))) return STATUS_PENDING;
++
++    ERR("Failed to submit transfer: %s\n", libusb_strerror(ret));
++    irp->Tail.Overlay.DriverContext[0] = NULL;
++    libusb_free_transfer(transfer);
++    decref_device(device);
++    if (ret == LIBUSB_ERROR_NO_DEVICE)
++    {
++        urb->UrbHeader.Status = USBD_STATUS_DEVICE_GONE;
++        return STATUS_DEVICE_NOT_CONNECTED;
++    }
++    urb->UrbHeader.Status = USBD_STATUS_REQUEST_FAILED;
++    return STATUS_UNSUCCESSFUL;
++}
++
++static NTSTATUS usb_finish_transfer(void *args)
++{
++    const struct usb_finish_transfer_params *params = args;
++    struct libusb_transfer *transfer = params->transfer;
++    struct unix_device *device = transfer->user_data;
++
++    if (params->irp)
++    {
++        URB *urb = IoGetCurrentIrpStackLocation(params->irp)->Parameters.Others.Argument1;
++        const unsigned char *data = transfer->buffer;
++        bool in = transfer->endpoint & LIBUSB_ENDPOINT_IN;
+ 
+-            case URB_FUNCTION_VENDOR_DEVICE:
+-            case URB_FUNCTION_VENDOR_INTERFACE:
+-            case URB_FUNCTION_VENDOR_ENDPOINT:
++        if (transfer->type == LIBUSB_TRANSFER_TYPE_CONTROL)
++        {
++            in = libusb_control_transfer_get_setup(transfer)->bmRequestType & LIBUSB_ENDPOINT_IN;
++            data = libusb_control_transfer_get_data(transfer);
++        }
++
++        urb->UrbHeader.Status = usbd_status_from_libusb(transfer->status);
++        if (transfer->status == LIBUSB_TRANSFER_COMPLETED)
++        {
++            switch (urb->UrbHeader.Function)
+             {
+-                struct _URB_CONTROL_VENDOR_OR_CLASS_REQUEST *req = &urb->UrbControlVendorClassRequest;
+-                req->TransferBufferLength = transfer->actual_length;
+-                if (req->TransferFlags & USBD_TRANSFER_DIRECTION_IN)
+-                    memcpy(transfer_buffer, libusb_control_transfer_get_data(transfer), transfer->actual_length);
+-                break;
++                case URB_FUNCTION_BULK_OR_INTERRUPT_TRANSFER:
++                    urb->UrbBulkOrInterruptTransfer.TransferBufferLength = transfer->actual_length;
++                    break;
++
++                case URB_FUNCTION_GET_DESCRIPTOR_FROM_DEVICE:
++                    urb->UrbControlDescriptorRequest.TransferBufferLength = transfer->actual_length;
++                    break;
++
++                case URB_FUNCTION_VENDOR_DEVICE:
++                case URB_FUNCTION_VENDOR_INTERFACE:
++                case URB_FUNCTION_VENDOR_ENDPOINT:
++                    urb->UrbControlVendorClassRequest.TransferBufferLength = transfer->actual_length;
++                    break;
++
++                default:
++                    ERR("Unexpected function %#x.\n", urb->UrbHeader.Function);
+             }
+-
+-            default:
+-                ERR("Unexpected function %#x.\n", urb->UrbHeader.Function);
++            if (in) memcpy(params->transfer_buffer, data, transfer->actual_length);
+         }
+     }
+ 
+-    event.type = USB_EVENT_TRANSFER_COMPLETE;
+-    event.u.completed_irp = irp;
+-    queue_event(&event);
++    libusb_free_transfer(transfer);
++    decref_device(device);
++    return STATUS_SUCCESS;
+ }
+ 
+ struct pipe
+@@ -419,7 +501,8 @@ static NTSTATUS usb_submit_urb(void *args)
+     IRP *irp = params->irp;
+ 
+     URB *urb = IoGetCurrentIrpStackLocation(irp)->Parameters.Others.Argument1;
+-    libusb_device_handle *handle = params->device->handle;
++    struct unix_device *device = params->device;
++    libusb_device_handle *handle = device->handle;
+     struct libusb_transfer *transfer;
+     int ret;
+ 
+@@ -442,82 +525,43 @@ static NTSTATUS usb_submit_urb(void *args)
+         {
+             struct _URB_BULK_OR_INTERRUPT_TRANSFER *req = &urb->UrbBulkOrInterruptTransfer;
+             struct pipe pipe = get_pipe(req->PipeHandle);
+-            struct transfer_ctx *transfer_ctx;
+-
+-            if (!(transfer_ctx = calloc(1, sizeof(*transfer_ctx))))
+-                return STATUS_NO_MEMORY;
+-            transfer_ctx->irp = irp;
+-            transfer_ctx->transfer_buffer = params->transfer_buffer;
+ 
+-            if (!(transfer = libusb_alloc_transfer(0)))
++            if (pipe.type != UsbdPipeTypeBulk && pipe.type != UsbdPipeTypeInterrupt)
+             {
+-                free(transfer_ctx);
+-                return STATUS_NO_MEMORY;
++                WARN("Invalid pipe type %#x.\n", pipe.type);
++                urb->UrbHeader.Status = USBD_STATUS_INVALID_PIPE_HANDLE;
++                return STATUS_INVALID_PARAMETER;
+             }
+-            irp->Tail.Overlay.DriverContext[0] = transfer;
++
++            if (!(transfer = alloc_transfer(req->TransferBufferLength)))
++                return STATUS_NO_MEMORY;
++            if (!(pipe.endpoint & LIBUSB_ENDPOINT_IN))
++                memcpy(transfer->buffer, params->transfer_buffer, req->TransferBufferLength);
+ 
+             if (pipe.type == UsbdPipeTypeBulk)
+-            {
+-                libusb_fill_bulk_transfer(transfer, handle, pipe.endpoint,
+-                        params->transfer_buffer, req->TransferBufferLength, transfer_cb, transfer_ctx, 0);
+-            }
+-            else if (pipe.type == UsbdPipeTypeInterrupt)
+-            {
+-                libusb_fill_interrupt_transfer(transfer, handle, pipe.endpoint,
+-                        params->transfer_buffer, req->TransferBufferLength, transfer_cb, transfer_ctx, 0);
+-            }
++                libusb_fill_bulk_transfer(transfer, handle, pipe.endpoint, transfer->buffer,
++                        req->TransferBufferLength, transfer_cb, device, 0);
+             else
+-            {
+-                WARN("Invalid pipe type %#x.\n", pipe.type);
+-                free(transfer_ctx);
+-                libusb_free_transfer(transfer);
+-                return USBD_STATUS_INVALID_PIPE_HANDLE;
+-            }
++                libusb_fill_interrupt_transfer(transfer, handle, pipe.endpoint, transfer->buffer,
++                        req->TransferBufferLength, transfer_cb, device, 0);
+ 
+-            transfer->flags = LIBUSB_TRANSFER_FREE_TRANSFER;
+-            ret = libusb_submit_transfer(transfer);
+-            if (ret < 0)
+-                ERR("Failed to submit bulk transfer: %s\n", libusb_strerror(ret));
+-
+-            return STATUS_PENDING;
++            return submit_transfer(device, irp, transfer);
+         }
+ 
+         case URB_FUNCTION_GET_DESCRIPTOR_FROM_DEVICE:
+         {
+             struct _URB_CONTROL_DESCRIPTOR_REQUEST *req = &urb->UrbControlDescriptorRequest;
+-            struct transfer_ctx *transfer_ctx;
+-            unsigned char *buffer;
+-
+-            if (!(transfer_ctx = calloc(1, sizeof(*transfer_ctx))))
+-                return STATUS_NO_MEMORY;
+-            transfer_ctx->irp = irp;
+-            transfer_ctx->transfer_buffer = params->transfer_buffer;
+ 
+-            if (!(transfer = libusb_alloc_transfer(0)))
+-            {
+-                free(transfer_ctx);
++            if (!(transfer = alloc_transfer(sizeof(struct libusb_control_setup) + req->TransferBufferLength)))
+                 return STATUS_NO_MEMORY;
+-            }
+-            irp->Tail.Overlay.DriverContext[0] = transfer;
+ 
+-            if (!(buffer = malloc(sizeof(struct libusb_control_setup) + req->TransferBufferLength)))
+-            {
+-                free(transfer_ctx);
+-                libusb_free_transfer(transfer);
+-                return STATUS_NO_MEMORY;
+-            }
+-
+-            libusb_fill_control_setup(buffer,
++            libusb_fill_control_setup(transfer->buffer,
+                     LIBUSB_ENDPOINT_IN | LIBUSB_REQUEST_TYPE_STANDARD | LIBUSB_RECIPIENT_DEVICE,
+                     LIBUSB_REQUEST_GET_DESCRIPTOR, (req->DescriptorType << 8) | req->Index,
+                     req->LanguageId, req->TransferBufferLength);
+-            libusb_fill_control_transfer(transfer, handle, buffer, transfer_cb, transfer_ctx, 0);
+-            transfer->flags = LIBUSB_TRANSFER_FREE_BUFFER | LIBUSB_TRANSFER_FREE_TRANSFER;
+-            ret = libusb_submit_transfer(transfer);
+-            if (ret < 0)
+-                ERR("Failed to submit GET_DESCRIPTOR transfer: %s\n", libusb_strerror(ret));
++            libusb_fill_control_transfer(transfer, handle, transfer->buffer, transfer_cb, device, 0);
+ 
+-            return STATUS_PENDING;
++            return submit_transfer(device, irp, transfer);
+         }
+ 
+         case URB_FUNCTION_SELECT_CONFIGURATION:
+@@ -525,12 +569,32 @@ static NTSTATUS usb_submit_urb(void *args)
+             struct _URB_SELECT_CONFIGURATION *req = &urb->UrbSelectConfiguration;
+             ULONG i;
+ 
++            /* a null descriptor returns the device to the unconfigured state */
++            if (!req->ConfigurationDescriptor)
++            {
++                release_interface(device);
++                return STATUS_SUCCESS;
++            }
++
+             /* FIXME: In theory, we'd call libusb_set_configuration() here, but
+              * the CASIO FX-9750GII (which has only one configuration) goes into
+              * an error state if it receives a SET_CONFIGURATION request. Maybe
+              * we should skip setting that if and only if the configuration is
+              * already active? */
+ 
++            /* macOS finds endpoints only on claimed interfaces. */
++            if (device->claimed_interface != req->Interface.InterfaceNumber)
++            {
++                release_interface(device);
++                if ((ret = libusb_claim_interface(handle, req->Interface.InterfaceNumber)) < 0)
++                {
++                    WARN("Failed to claim interface %u: %s\n", req->Interface.InterfaceNumber, libusb_strerror(ret));
++                    urb->UrbHeader.Status = USBD_STATUS_REQUEST_FAILED;
++                    return STATUS_ACCESS_DENIED;
++                }
++                device->claimed_interface = req->Interface.InterfaceNumber;
++            }
++
+             for (i = 0; i < req->Interface.NumberOfPipes; ++i)
+             {
+                 USBD_PIPE_INFORMATION *pipe = &req->Interface.Pipes[i];
+@@ -546,13 +610,6 @@ static NTSTATUS usb_submit_urb(void *args)
+         {
+             struct _URB_CONTROL_VENDOR_OR_CLASS_REQUEST *req = &urb->UrbControlVendorClassRequest;
+             uint8_t req_type = LIBUSB_REQUEST_TYPE_VENDOR;
+-            struct transfer_ctx *transfer_ctx;
+-            unsigned char *buffer;
+-
+-            if (!(transfer_ctx = calloc(1, sizeof(*transfer_ctx))))
+-                return STATUS_NO_MEMORY;
+-            transfer_ctx->irp = irp;
+-            transfer_ctx->transfer_buffer = params->transfer_buffer;
+ 
+             if (urb->UrbHeader.Function == URB_FUNCTION_VENDOR_DEVICE)
+                 req_type |= LIBUSB_RECIPIENT_DEVICE;
+@@ -566,31 +623,16 @@ static NTSTATUS usb_submit_urb(void *args)
+             if (req->TransferFlags & ~USBD_TRANSFER_DIRECTION_IN)
+                 FIXME("Unhandled flags %#x.\n", (int)req->TransferFlags);
+ 
+-            if (!(transfer = libusb_alloc_transfer(0)))
+-            {
+-                free(transfer_ctx);
+-                return STATUS_NO_MEMORY;
+-            }
+-            irp->Tail.Overlay.DriverContext[0] = transfer;
+-
+-            if (!(buffer = malloc(sizeof(struct libusb_control_setup) + req->TransferBufferLength)))
+-            {
+-                free(transfer_ctx);
+-                libusb_free_transfer(transfer);
++            if (!(transfer = alloc_transfer(sizeof(struct libusb_control_setup) + req->TransferBufferLength)))
+                 return STATUS_NO_MEMORY;
+-            }
+ 
+-            libusb_fill_control_setup(buffer, req_type, req->Request,
++            libusb_fill_control_setup(transfer->buffer, req_type, req->Request,
+                     req->Value, req->Index, req->TransferBufferLength);
+             if (!(req->TransferFlags & USBD_TRANSFER_DIRECTION_IN))
+-                memcpy(buffer + LIBUSB_CONTROL_SETUP_SIZE, params->transfer_buffer, req->TransferBufferLength);
+-            libusb_fill_control_transfer(transfer, handle, buffer, transfer_cb, transfer_ctx, 0);
+-            transfer->flags = LIBUSB_TRANSFER_FREE_BUFFER | LIBUSB_TRANSFER_FREE_TRANSFER;
+-            ret = libusb_submit_transfer(transfer);
+-            if (ret < 0)
+-                ERR("Failed to submit vendor-specific interface transfer: %s\n", libusb_strerror(ret));
+-
+-            return STATUS_PENDING;
++                memcpy(transfer->buffer + LIBUSB_CONTROL_SETUP_SIZE, params->transfer_buffer, req->TransferBufferLength);
++            libusb_fill_control_transfer(transfer, handle, transfer->buffer, transfer_cb, device, 0);
++
++            return submit_transfer(device, irp, transfer);
+         }
+ 
+         default:
+@@ -605,33 +647,13 @@ static NTSTATUS usb_cancel_transfer(void *args)
+     const struct usb_cancel_transfer_params *params = args;
+     int ret;
+ 
+-    if ((ret = libusb_cancel_transfer(params->transfer)) < 0)
++    /* LIBUSB_ERROR_NOT_FOUND: it has completed already */
++    if ((ret = libusb_cancel_transfer(params->transfer)) < 0 && ret != LIBUSB_ERROR_NOT_FOUND)
+         ERR("Failed to cancel transfer: %s\n", libusb_strerror(ret));
+ 
+     return STATUS_SUCCESS;
+ }
+ 
+-static void decref_device(struct unix_device *device)
+-{
+-    pthread_mutex_lock(&device_mutex);
+-
+-    if (--device->refcount)
+-    {
+-        pthread_mutex_unlock(&device_mutex);
+-        return;
+-    }
+-
+-    list_remove(&device->entry);
+-
+-    pthread_mutex_unlock(&device_mutex);
+-
+-    if (device->parent)
+-        decref_device(device->parent);
+-    else
+-        libusb_close(device->handle);
+-    free(device);
+-}
+-
+ static NTSTATUS usb_destroy_device(void *args)
+ {
+     const struct usb_destroy_device_params *params = args;
+@@ -650,5 +672,6 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
+     X(usb_exit),
+     X(usb_submit_urb),
+     X(usb_cancel_transfer),
++    X(usb_finish_transfer),
+     X(usb_destroy_device),
+ };
+diff --git a/dlls/wineusb.sys/unixlib.h b/dlls/wineusb.sys/unixlib.h
+index 33469f5a2b5..36f0bba237d 100644
+--- a/dlls/wineusb.sys/unixlib.h
++++ b/dlls/wineusb.sys/unixlib.h
+@@ -48,7 +48,7 @@ struct usb_event
+             INT16 interface_index;
+         } added_device;
+         struct unix_device *removed_device;
+-        IRP *completed_irp;
++        void *completed_transfer;
+     } u;
+ };
+ 
+@@ -69,6 +69,15 @@ struct usb_cancel_transfer_params
+     void *transfer;
+ };
+ 
++/* Copy the result of a completed transfer to its IRP, and free the transfer.
++ * If the IRP is already gone, irp is NULL. */
++struct usb_finish_transfer_params
++{
++    void *transfer;
++    IRP *irp;
++    void *transfer_buffer;
++};
++
+ struct usb_destroy_device_params
+ {
+     struct unix_device *device;
+@@ -81,6 +90,7 @@ enum unix_funcs
+     unix_usb_exit,
+     unix_usb_submit_urb,
+     unix_usb_cancel_transfer,
++    unix_usb_finish_transfer,
+     unix_usb_destroy_device,
+ };
+ 
+diff --git a/dlls/wineusb.sys/wineusb.c b/dlls/wineusb.sys/wineusb.c
+index 806c197e18a..5e0122d2262 100644
+--- a/dlls/wineusb.sys/wineusb.c
++++ b/dlls/wineusb.sys/wineusb.c
+@@ -67,6 +67,13 @@ DECLARE_CRITICAL_SECTION(wineusb_cs);
+ 
+ static struct list device_list = LIST_INIT(device_list);
+ 
++/* IRPs that wait for a transfer. DriverContext[0] is the transfer, and
++ * DriverContext[1] the device. Protected by wineusb_cs. Whoever removes an IRP
++ * from the list completes it.
++ *
++ * Lock order: the cancel spin lock, then wineusb_cs. */
++static LIST_ENTRY pending_irps = {&pending_irps, &pending_irps};
++
+ struct usb_device
+ {
+     struct list entry;
+@@ -82,8 +89,6 @@ struct usb_device
+     uint16_t vendor, product, revision, usbver;
+ 
+     struct unix_device *unix_device;
+-
+-    LIST_ENTRY irp_list;
+ };
+ 
+ static DRIVER_OBJECT *driver_obj;
+@@ -123,7 +128,6 @@ static void add_unix_device(const struct usb_add_device_event *event)
+     device = device_obj->DeviceExtension;
+     device->device_obj = device_obj;
+     device->unix_device = event->device;
+-    InitializeListHead(&device->irp_list);
+     device->removed = FALSE;
+ 
+     device->interface = event->interface;
+@@ -173,14 +177,87 @@ static void remove_unix_device(struct unix_device *unix_device)
+ 
+ static HANDLE event_thread;
+ 
+-static void complete_irp(IRP *irp)
++static void *get_transfer_buffer(URB *urb)
++{
++    void *buffer;
++    MDL *mdl;
++
++    switch (urb->UrbHeader.Function)
++    {
++        case URB_FUNCTION_BULK_OR_INTERRUPT_TRANSFER:
++            buffer = urb->UrbBulkOrInterruptTransfer.TransferBuffer;
++            mdl = urb->UrbBulkOrInterruptTransfer.TransferBufferMDL;
++            break;
++
++        case URB_FUNCTION_GET_DESCRIPTOR_FROM_DEVICE:
++            buffer = urb->UrbControlDescriptorRequest.TransferBuffer;
++            mdl = urb->UrbControlDescriptorRequest.TransferBufferMDL;
++            break;
++
++        case URB_FUNCTION_VENDOR_DEVICE:
++        case URB_FUNCTION_VENDOR_INTERFACE:
++        case URB_FUNCTION_VENDOR_ENDPOINT:
++            buffer = urb->UrbControlVendorClassRequest.TransferBuffer;
++            mdl = urb->UrbControlVendorClassRequest.TransferBufferMDL;
++            break;
++
++        default:
++            return NULL;
++    }
++    return mdl ? MmGetSystemAddressForMdlSafe(mdl, NormalPagePriority) : buffer;
++}
++
++static void cancel_transfer(IRP *irp)
++{
++    struct usb_cancel_transfer_params params =
++    {
++        .transfer = irp->Tail.Overlay.DriverContext[0],
++    };
++
++    WINE_UNIX_CALL(unix_usb_cancel_transfer, &params);
++}
++
++/* Called with the cancel spin lock held, so complete_transfer() and
++ * remove_pending_irps() cannot take the IRP away. */
++static void WINAPI cancel_irp(DEVICE_OBJECT *device_obj, IRP *irp)
+ {
+     EnterCriticalSection(&wineusb_cs);
+-    RemoveEntryList(&irp->Tail.Overlay.ListEntry);
++    cancel_transfer(irp);
+     LeaveCriticalSection(&wineusb_cs);
++    IoReleaseCancelSpinLock(irp->CancelIrql);
++}
+ 
+-    irp->IoStatus.Status = STATUS_SUCCESS;
+-    IoCompleteRequest(irp, IO_NO_INCREMENT);
++static void complete_transfer(void *transfer)
++{
++    struct usb_finish_transfer_params params =
++    {
++        .transfer = transfer,
++    };
++    LIST_ENTRY *entry;
++    KIRQL irql;
++
++    IoAcquireCancelSpinLock(&irql);
++    EnterCriticalSection(&wineusb_cs);
++    for (entry = pending_irps.Flink; entry != &pending_irps; entry = entry->Flink)
++    {
++        IRP *irp = CONTAINING_RECORD(entry, IRP, Tail.Overlay.ListEntry);
++
++        if (irp->Tail.Overlay.DriverContext[0] != transfer) continue;
++        IoSetCancelRoutine(irp, NULL);
++        RemoveEntryList(entry);
++        params.irp = irp;
++        params.transfer_buffer = get_transfer_buffer(IoGetCurrentIrpStackLocation(irp)->Parameters.Others.Argument1);
++        break;
++    }
++    WINE_UNIX_CALL(unix_usb_finish_transfer, &params);
++    LeaveCriticalSection(&wineusb_cs);
++    IoReleaseCancelSpinLock(irql);
++
++    if (params.irp)
++    {
++        params.irp->IoStatus.Status = STATUS_SUCCESS;
++        IoCompleteRequest(params.irp, IO_NO_INCREMENT);
++    }
+ }
+ 
+ static DWORD CALLBACK event_thread_proc(void *arg)
+@@ -209,7 +286,7 @@ static DWORD CALLBACK event_thread_proc(void *arg)
+                 break;
+ 
+             case USB_EVENT_TRANSFER_COMPLETE:
+-                complete_irp(event.u.completed_irp);
++                complete_transfer(event.u.completed_transfer);
+                 break;
+         }
+     }
+@@ -441,14 +518,33 @@ static NTSTATUS query_id(struct usb_device *device, IRP *irp, BUS_QUERY_ID_TYPE
+     return STATUS_SUCCESS;
+ }
+ 
++/* Fail all IRPs of a device that is gone. Their transfers finish later. */
+ static void remove_pending_irps(struct usb_device *device)
+ {
+-    LIST_ENTRY *entry;
++    LIST_ENTRY removed, *entry, *next;
++    KIRQL irql;
+     IRP *irp;
+ 
+-    while ((entry = RemoveHeadList(&device->irp_list)) != &device->irp_list)
++    InitializeListHead(&removed);
++
++    IoAcquireCancelSpinLock(&irql);
++    EnterCriticalSection(&wineusb_cs);
++    for (entry = pending_irps.Flink; entry != &pending_irps; entry = next)
+     {
++        next = entry->Flink;
+         irp = CONTAINING_RECORD(entry, IRP, Tail.Overlay.ListEntry);
++        if (irp->Tail.Overlay.DriverContext[1] != device) continue;
++        IoSetCancelRoutine(irp, NULL);
++        RemoveEntryList(entry);
++        InsertTailList(&removed, entry);
++        cancel_transfer(irp);
++    }
++    LeaveCriticalSection(&wineusb_cs);
++    IoReleaseCancelSpinLock(irql);
++
++    while (!IsListEmpty(&removed))
++    {
++        irp = CONTAINING_RECORD(RemoveHeadList(&removed), IRP, Tail.Overlay.ListEntry);
+         irp->IoStatus.Status = STATUS_DELETE_PENDING;
+         irp->IoStatus.Information = 0;
+         IoCompleteRequest(irp, IO_NO_INCREMENT);
+@@ -485,13 +581,13 @@ static NTSTATUS pdo_pnp(DEVICE_OBJECT *device_obj, IRP *irp)
+ 
+         case IRP_MN_SURPRISE_REMOVAL:
+             EnterCriticalSection(&wineusb_cs);
+-            remove_pending_irps(device);
+             if (!device->removed)
+             {
+                 device->removed = TRUE;
+                 list_remove(&device->entry);
+             }
+             LeaveCriticalSection(&wineusb_cs);
++            remove_pending_irps(device);
+             ret = STATUS_SUCCESS;
+             break;
+ 
+@@ -536,22 +632,22 @@ static NTSTATUS usb_submit_urb(struct usb_device *device, IRP *irp)
+     {
+         case URB_FUNCTION_ABORT_PIPE:
+         {
+-            LIST_ENTRY *entry, *mark;
++            HANDLE pipe = urb->UrbPipeRequest.PipeHandle;
++            LIST_ENTRY *entry;
+ 
+             /* The documentation states that URB_FUNCTION_ABORT_PIPE may
+              * complete before outstanding requests complete, so we don't need
+              * to wait for them. */
+             EnterCriticalSection(&wineusb_cs);
+-            mark = &device->irp_list;
+-            for (entry = mark->Flink; entry != mark; entry = entry->Flink)
++            for (entry = pending_irps.Flink; entry != &pending_irps; entry = entry->Flink)
+             {
+                 IRP *queued_irp = CONTAINING_RECORD(entry, IRP, Tail.Overlay.ListEntry);
+-                struct usb_cancel_transfer_params params =
+-                {
+-                    .transfer = queued_irp->Tail.Overlay.DriverContext[0],
+-                };
++                URB *queued_urb = IoGetCurrentIrpStackLocation(queued_irp)->Parameters.Others.Argument1;
+ 
+-                WINE_UNIX_CALL(unix_usb_cancel_transfer, &params);
++                if (queued_irp->Tail.Overlay.DriverContext[1] == device
++                        && queued_urb->UrbHeader.Function == URB_FUNCTION_BULK_OR_INTERRUPT_TRANSFER
++                        && queued_urb->UrbBulkOrInterruptTransfer.PipeHandle == pipe)
++                    cancel_transfer(queued_irp);
+             }
+             LeaveCriticalSection(&wineusb_cs);
+ 
+@@ -570,45 +666,11 @@ static NTSTATUS usb_submit_urb(struct usb_device *device, IRP *irp)
+             {
+                 .device = device->unix_device,
+                 .irp = irp,
++                .transfer_buffer = get_transfer_buffer(urb),
+             };
+ 
+-            switch (urb->UrbHeader.Function)
+-            {
+-                case URB_FUNCTION_BULK_OR_INTERRUPT_TRANSFER:
+-                {
+-                    struct _URB_BULK_OR_INTERRUPT_TRANSFER *req = &urb->UrbBulkOrInterruptTransfer;
+-                    if (req->TransferBufferMDL)
+-                        params.transfer_buffer = MmGetSystemAddressForMdlSafe(req->TransferBufferMDL, NormalPagePriority);
+-                    else
+-                        params.transfer_buffer = req->TransferBuffer;
+-                    break;
+-                }
+-
+-                case URB_FUNCTION_GET_DESCRIPTOR_FROM_DEVICE:
+-                {
+-                    struct _URB_CONTROL_DESCRIPTOR_REQUEST *req = &urb->UrbControlDescriptorRequest;
+-                    if (req->TransferBufferMDL)
+-                        params.transfer_buffer = MmGetSystemAddressForMdlSafe(req->TransferBufferMDL, NormalPagePriority);
+-                    else
+-                        params.transfer_buffer = req->TransferBuffer;
+-                    break;
+-                }
+-
+-                case URB_FUNCTION_VENDOR_DEVICE:
+-                case URB_FUNCTION_VENDOR_INTERFACE:
+-                case URB_FUNCTION_VENDOR_ENDPOINT:
+-                {
+-                    struct _URB_CONTROL_VENDOR_OR_CLASS_REQUEST *req = &urb->UrbControlVendorClassRequest;
+-                    if (req->TransferBufferMDL)
+-                        params.transfer_buffer = MmGetSystemAddressForMdlSafe(req->TransferBufferMDL, NormalPagePriority);
+-                    else
+-                        params.transfer_buffer = req->TransferBuffer;
+-                    break;
+-                }
+-            }
+-
+             /* Hold the wineusb lock while submitting and queuing, and
+-             * similarly hold it in complete_irp(). That way, if libusb reports
++             * similarly hold it in complete_transfer(). That way, if libusb reports
+              * completion between submitting and queuing, we won't try to
+              * dequeue the IRP until it's actually been queued. */
+             EnterCriticalSection(&wineusb_cs);
+@@ -616,7 +678,13 @@ static NTSTATUS usb_submit_urb(struct usb_device *device, IRP *irp)
+             if (status == STATUS_PENDING)
+             {
+                 IoMarkIrpPending(irp);
+-                InsertTailList(&device->irp_list, &irp->Tail.Overlay.ListEntry);
++                irp->Tail.Overlay.DriverContext[1] = device;
++                InsertTailList(&pending_irps, &irp->Tail.Overlay.ListEntry);
++                IoSetCancelRoutine(irp, cancel_irp);
++                /* If it was cancelled before we set the routine, nobody else
++                 * will cancel the transfer. */
++                if (irp->Cancel && IoSetCancelRoutine(irp, NULL))
++                    cancel_transfer(irp);
+             }
+             LeaveCriticalSection(&wineusb_cs);
+ 
+diff --git a/dlls/winusb.sys/Makefile.in b/dlls/winusb.sys/Makefile.in
+new file mode 100644
+index 00000000000..d0323f10c0c
+--- /dev/null
++++ b/dlls/winusb.sys/Makefile.in
+@@ -0,0 +1,7 @@
++MODULE        = winusb.sys
++IMPORTS       = ntoskrnl usbd
++EXTRADLLFLAGS = -Wl,--subsystem,native
++
++SOURCES = \
++	winusb.c \
++	winusb.rc
+diff --git a/dlls/winusb.sys/winusb.c b/dlls/winusb.sys/winusb.c
+new file mode 100644
+index 00000000000..e55bdcd8156
+--- /dev/null
++++ b/dlls/winusb.sys/winusb.c
+@@ -0,0 +1,878 @@
++/*
++ * WinUSB function driver
++ *
++ * Copyright 2026 Mark Dymek
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include <stdlib.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winbase.h"
++#include "winternl.h"
++#include "winioctl.h"
++#include "ddk/wdm.h"
++#include "ddk/usb.h"
++#include "ddk/usbioctl.h"
++#include "ddk/usbdlib.h"
++#include "winusbio.h"
++#include "wine/debug.h"
++#include "wine/list.h"
++
++#include "winusb_ioctl.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(winusb);
++
++/* Protects the pipe states and the requests. Never held while
++ * calling another driver or completing an IRP. */
++static CRITICAL_SECTION winusb_cs;
++static CRITICAL_SECTION_DEBUG winusb_cs_debug =
++{
++    0, 0, &winusb_cs, { &winusb_cs_debug.ProcessLocksList, &winusb_cs_debug.ProcessLocksList },
++    0, 0, { (DWORD_PTR)(__FILE__ ": winusb_cs") }
++};
++static CRITICAL_SECTION winusb_cs = { &winusb_cs_debug, -1, 0, 0, 0, 0 };
++
++/* A pipe sends one request at a time to the bus driver, and queues the rest. */
++struct winusb_pipe
++{
++    struct winusb_device *device;
++    USBD_PIPE_HANDLE handle;
++    UCHAR address;
++    USHORT packet_size;
++
++    ULONG timeout; /* in ms, 0 for none */
++    BOOL auto_flush;
++
++    struct list queue;
++    struct request *current;
++
++    BYTE *kept; /* data that did not fit in the last read */
++    ULONG kept_offset, kept_size;
++};
++
++struct winusb_device
++{
++    DEVICE_OBJECT *fdo, *pdo, *lower;
++
++    USB_CONFIGURATION_DESCRIPTOR *config;
++
++    UNICODE_STRING *interfaces; /* symbolic links */
++    unsigned int interface_count;
++
++    BOOL removed;
++    BOOL opened;
++
++    /* valid while the device is open */
++    struct winusb_pipe *pipes;
++    unsigned int pipe_count;
++
++    unsigned int request_count;
++    KEVENT idle; /* set while request_count is 0 */
++};
++
++/* One read or write. */
++struct request
++{
++    struct list entry; /* in the queue of the pipe, until it is sent */
++    LONG refcount;
++    struct winusb_pipe *pipe;
++    BOOL queued;
++
++    KEVENT completed; /* set when the program has the result */
++
++    IRP *irp;   /* from the program */
++    BYTE *data; /* of the program */
++    ULONG size;
++
++    IRP *lower_irp; /* to the bus driver */
++    struct _URB_BULK_OR_INTERRUPT_TRANSFER urb;
++    BYTE *buffer; /* for reads, rounded up to whole packets */
++
++    KTIMER timer;
++    KDPC timeout_dpc;
++    BOOL timer_set;
++    LONG timed_out;
++};
++
++/* Send a URB to the bus driver and wait until it is done. */
++static NTSTATUS submit_urb_sync(struct winusb_device *device, URB *urb)
++{
++    IO_STATUS_BLOCK io;
++    NTSTATUS status;
++    KEVENT event;
++    IRP *irp;
++
++    KeInitializeEvent(&event, NotificationEvent, FALSE);
++    if (!(irp = IoBuildDeviceIoControlRequest(IOCTL_INTERNAL_USB_SUBMIT_URB, device->lower,
++            NULL, 0, NULL, 0, TRUE, &event, &io)))
++        return STATUS_NO_MEMORY;
++    IoGetNextIrpStackLocation(irp)->Parameters.Others.Argument1 = urb;
++
++    if ((status = IoCallDriver(device->lower, irp)) == STATUS_PENDING)
++    {
++        KeWaitForSingleObject(&event, Executive, KernelMode, FALSE, NULL);
++        status = io.Status;
++    }
++    if (!status && !USBD_SUCCESS(urb->UrbHeader.Status))
++        status = STATUS_UNSUCCESSFUL;
++    return status;
++}
++
++static NTSTATUS get_config_descriptor(struct winusb_device *device, void *buffer, ULONG *size)
++{
++    struct _URB_CONTROL_DESCRIPTOR_REQUEST urb = {0};
++    NTSTATUS status;
++
++    urb.Hdr.Length = sizeof(urb);
++    urb.Hdr.Function = URB_FUNCTION_GET_DESCRIPTOR_FROM_DEVICE;
++    urb.DescriptorType = USB_CONFIGURATION_DESCRIPTOR_TYPE;
++    urb.TransferBuffer = buffer;
++    urb.TransferBufferLength = *size;
++    status = submit_urb_sync(device, (URB *)&urb);
++    *size = urb.TransferBufferLength;
++    return status;
++}
++
++static NTSTATUS read_config_descriptor(struct winusb_device *device)
++{
++    USB_CONFIGURATION_DESCRIPTOR header, *config;
++    ULONG size = sizeof(header);
++    NTSTATUS status;
++
++    if ((status = get_config_descriptor(device, &header, &size))) return status;
++    if (size < sizeof(header) || header.wTotalLength < sizeof(header)) return STATUS_DEVICE_DATA_ERROR;
++
++    size = header.wTotalLength;
++    if (!(config = malloc(size))) return STATUS_NO_MEMORY;
++    if (!(status = get_config_descriptor(device, config, &size))
++            && (size < header.wTotalLength || config->wTotalLength != header.wTotalLength))
++        status = STATUS_DEVICE_DATA_ERROR;
++    if (status)
++    {
++        free(config);
++        return status;
++    }
++    device->config = config;
++    return STATUS_SUCCESS;
++}
++
++static void register_interface(struct winusb_device *device, const WCHAR *guid_string)
++{
++    UNICODE_STRING string, link, *interfaces;
++    NTSTATUS status;
++    GUID guid;
++
++    RtlInitUnicodeString(&string, guid_string);
++    if (RtlGUIDFromString(&string, &guid))
++    {
++        WARN("Ignoring invalid interface GUID %s.\n", debugstr_w(guid_string));
++        return;
++    }
++    if ((status = IoRegisterDeviceInterface(device->pdo, &guid, NULL, &link)))
++    {
++        ERR("Failed to register interface %s, status %#lx.\n", debugstr_guid(&guid), status);
++        return;
++    }
++    if (!(interfaces = realloc(device->interfaces, (device->interface_count + 1) * sizeof(*interfaces))))
++    {
++        RtlFreeUnicodeString(&link);
++        return;
++    }
++    device->interfaces = interfaces;
++    device->interfaces[device->interface_count++] = link;
++    IoSetDeviceInterfaceState(&link, TRUE);
++}
++
++/* Publish the interface GUIDs that the INF stored for this device. */
++static void register_interfaces(struct winusb_device *device)
++{
++    static const WCHAR *const names[] = {L"DeviceInterfaceGUIDs", L"DeviceInterfaceGUID"};
++    WCHAR buffer[1024];
++    KEY_VALUE_PARTIAL_INFORMATION *info = (KEY_VALUE_PARTIAL_INFORMATION *)buffer;
++    UNICODE_STRING name;
++    const WCHAR *guid;
++    NTSTATUS status;
++    unsigned int i;
++    HANDLE key;
++    ULONG size;
++
++    if ((status = IoOpenDeviceRegistryKey(device->pdo, PLUGPLAY_REGKEY_DEVICE, KEY_READ, &key)))
++    {
++        ERR("Failed to open the device key, status %#lx.\n", status);
++        return;
++    }
++    for (i = 0; i < ARRAY_SIZE(names) && !device->interface_count; ++i)
++    {
++        memset(buffer, 0, sizeof(buffer));
++        RtlInitUnicodeString(&name, names[i]);
++        /* leave room for the two terminators, in case they are missing */
++        if (NtQueryValueKey(key, &name, KeyValuePartialInformation, info,
++                sizeof(buffer) - 2 * sizeof(WCHAR), &size))
++            continue;
++        for (guid = (const WCHAR *)info->Data; *guid; guid += wcslen(guid) + 1)
++        {
++            register_interface(device, guid);
++            if (info->Type != REG_MULTI_SZ) break;
++        }
++    }
++    NtClose(key);
++    if (!device->interface_count) WARN("The device has no interface GUID; programs cannot find it.\n");
++}
++
++static void unregister_interfaces(struct winusb_device *device)
++{
++    unsigned int i;
++
++    for (i = 0; i < device->interface_count; ++i)
++    {
++        IoSetDeviceInterfaceState(&device->interfaces[i], FALSE);
++        RtlFreeUnicodeString(&device->interfaces[i]);
++    }
++    free(device->interfaces);
++    device->interfaces = NULL;
++    device->interface_count = 0;
++}
++
++static void release_request(struct request *request)
++{
++    struct winusb_device *device = request->pipe->device;
++
++    if (InterlockedDecrement(&request->refcount)) return;
++
++    if (request->lower_irp) IoFreeIrp(request->lower_irp);
++    free(request->buffer);
++    free(request);
++
++    EnterCriticalSection(&winusb_cs);
++    if (!--device->request_count) KeSetEvent(&device->idle, IO_NO_INCREMENT, FALSE);
++    LeaveCriticalSection(&winusb_cs);
++}
++
++/* Give the result to the program. Called once for each request, by whoever took
++ * it off the queue or, once it was sent, by its completion routine. */
++static void complete_request(struct request *request, NTSTATUS status, ULONG size)
++{
++    IRP *irp = request->irp;
++    KIRQL irql;
++
++    TRACE("request %p, status %#lx, size %lu.\n", request, status, size);
++
++    /* after this, cancel_request() cannot be running */
++    IoAcquireCancelSpinLock(&irql);
++    IoSetCancelRoutine(irp, NULL);
++    IoReleaseCancelSpinLock(irql);
++
++    irp->IoStatus.Status = status;
++    irp->IoStatus.Information = size;
++    IoCompleteRequest(irp, IO_NO_INCREMENT);
++    KeSetEvent(&request->completed, IO_NO_INCREMENT, FALSE);
++    release_request(request);
++}
++
++/* Stop a request that the caller has a reference to. */
++static void stop_request(struct request *request)
++{
++    BOOL queued;
++
++    EnterCriticalSection(&winusb_cs);
++    if ((queued = request->queued))
++    {
++        list_remove(&request->entry);
++        request->queued = FALSE;
++    }
++    LeaveCriticalSection(&winusb_cs);
++
++    if (queued) complete_request(request, STATUS_CANCELLED, 0);
++    /* If it is not sent yet, the bus driver sees the cancel flag later. */
++    else if (request->lower_irp) IoCancelIrp(request->lower_irp);
++}
++
++/* Called with the cancel spin lock held, so the request still exists. */
++static void WINAPI cancel_request(DEVICE_OBJECT *device_obj, IRP *irp)
++{
++    struct request *request = irp->Tail.Overlay.DriverContext[0];
++
++    InterlockedIncrement(&request->refcount);
++    IoReleaseCancelSpinLock(irp->CancelIrql);
++    stop_request(request);
++    release_request(request);
++}
++
++static void WINAPI request_timeout(KDPC *dpc, void *context, void *arg1, void *arg2)
++{
++    struct request *request = context;
++
++    /* request_completed() waits for this function before it frees anything */
++    TRACE("request %p timed out.\n", request);
++    InterlockedExchange(&request->timed_out, TRUE);
++    IoCancelIrp(request->lower_irp);
++}
++
++static NTSTATUS get_request_status(const struct request *request)
++{
++    NTSTATUS status = request->lower_irp->IoStatus.Status;
++
++    if (status == STATUS_DELETE_PENDING) return STATUS_DEVICE_NOT_CONNECTED;
++    if (status) return status;
++    if (USBD_SUCCESS(request->urb.Hdr.Status)) return STATUS_SUCCESS;
++    switch (request->urb.Hdr.Status)
++    {
++        case USBD_STATUS_CANCELED:
++            return request->timed_out ? STATUS_IO_TIMEOUT : STATUS_CANCELLED;
++        case USBD_STATUS_DEVICE_GONE:
++            return STATUS_DEVICE_NOT_CONNECTED;
++        default:
++            return STATUS_UNSUCCESSFUL;
++    }
++}
++
++static void send_requests(struct winusb_pipe *pipe);
++
++/* Completion routine of the IRP to the bus driver. */
++static NTSTATUS WINAPI request_completed(DEVICE_OBJECT *device_obj, IRP *irp, void *context)
++{
++    struct request *request = context;
++    struct winusb_pipe *pipe = request->pipe;
++    NTSTATUS status;
++    ULONG size = 0;
++
++    if (request->timer_set) KeCancelTimer(&request->timer);
++
++    if (!(status = get_request_status(request)))
++        size = request->urb.TransferBufferLength;
++    if (!status && !request->buffer && size != request->size)
++    {
++        WARN("Only %lu of %lu bytes were written.\n", size, request->size);
++        status = STATUS_UNSUCCESSFUL;
++    }
++
++    EnterCriticalSection(&winusb_cs);
++    if (request->buffer && size)
++    {
++        ULONG copied = min(size, request->size);
++
++        memcpy(request->data, request->buffer, copied);
++        if (size > copied && !pipe->auto_flush)
++        {
++            pipe->kept = request->buffer;
++            pipe->kept_offset = copied;
++            pipe->kept_size = size - copied;
++            request->buffer = NULL;
++        }
++        size = copied;
++    }
++    pipe->current = NULL;
++    /* keep the pipe alive until the next request is sent */
++    ++pipe->device->request_count;
++    LeaveCriticalSection(&winusb_cs);
++
++    complete_request(request, status, size);
++    send_requests(pipe);
++
++    EnterCriticalSection(&winusb_cs);
++    if (!--pipe->device->request_count) KeSetEvent(&pipe->device->idle, IO_NO_INCREMENT, FALSE);
++    LeaveCriticalSection(&winusb_cs);
++    return STATUS_MORE_PROCESSING_REQUIRED; /* release_request() frees the IRP */
++}
++
++static void send_request(struct request *request)
++{
++    struct winusb_pipe *pipe = request->pipe;
++    IO_STACK_LOCATION *stack;
++    LARGE_INTEGER timeout;
++
++    request->urb.Hdr.Length = sizeof(request->urb);
++    request->urb.Hdr.Function = URB_FUNCTION_BULK_OR_INTERRUPT_TRANSFER;
++    request->urb.PipeHandle = pipe->handle;
++    if (request->buffer)
++    {
++        request->urb.TransferFlags = USBD_TRANSFER_DIRECTION_IN | USBD_SHORT_TRANSFER_OK;
++        request->urb.TransferBuffer = request->buffer;
++        request->urb.TransferBufferLength = (request->size + pipe->packet_size - 1) / pipe->packet_size * pipe->packet_size;
++    }
++    else
++    {
++        request->urb.TransferBuffer = request->data;
++        request->urb.TransferBufferLength = request->size;
++    }
++
++    stack = IoGetNextIrpStackLocation(request->lower_irp);
++    stack->MajorFunction = IRP_MJ_INTERNAL_DEVICE_CONTROL;
++    stack->Parameters.DeviceIoControl.IoControlCode = IOCTL_INTERNAL_USB_SUBMIT_URB;
++    stack->Parameters.Others.Argument1 = &request->urb;
++    IoSetCompletionRoutine(request->lower_irp, request_completed, request, TRUE, TRUE, TRUE);
++
++    if (pipe->timeout)
++    {
++        KeInitializeTimer(&request->timer);
++        KeInitializeDpc(&request->timeout_dpc, request_timeout, request);
++        timeout.QuadPart = pipe->timeout * (LONGLONG)-10000;
++        request->timer_set = TRUE;
++        KeSetTimer(&request->timer, timeout, &request->timeout_dpc);
++    }
++
++    /* the request may be gone when this returns */
++    IoCallDriver(pipe->device->lower, request->lower_irp);
++}
++
++/* Send the next request of a pipe, unless one is under way. */
++static void send_requests(struct winusb_pipe *pipe)
++{
++    struct request *request;
++    ULONG size;
++
++    for (;;)
++    {
++        EnterCriticalSection(&winusb_cs);
++        if (pipe->current || list_empty(&pipe->queue))
++        {
++            LeaveCriticalSection(&winusb_cs);
++            return;
++        }
++        request = LIST_ENTRY(list_head(&pipe->queue), struct request, entry);
++        list_remove(&request->entry);
++        request->queued = FALSE;
++
++        if (!pipe->kept)
++        {
++            pipe->current = request;
++            LeaveCriticalSection(&winusb_cs);
++            send_request(request);
++            return;
++        }
++
++        size = min(request->size, pipe->kept_size);
++        memcpy(request->data, pipe->kept + pipe->kept_offset, size);
++        pipe->kept_offset += size;
++        if (!(pipe->kept_size -= size))
++        {
++            free(pipe->kept);
++            pipe->kept = NULL;
++        }
++        LeaveCriticalSection(&winusb_cs);
++        complete_request(request, STATUS_SUCCESS, size);
++    }
++}
++
++/* Stop all requests of a pipe, and wait until the program has the results. It
++ * may free its buffers after that. The caller holds config_cs, so that no new
++ * requests are queued. */
++static void abort_pipe(struct winusb_pipe *pipe)
++{
++    struct request *request;
++    struct list queue;
++
++    list_init(&queue);
++
++    EnterCriticalSection(&winusb_cs);
++    list_move_tail(&queue, &pipe->queue);
++    LIST_FOR_EACH_ENTRY(request, &queue, struct request, entry)
++        request->queued = FALSE;
++    if ((request = pipe->current)) InterlockedIncrement(&request->refcount);
++    LeaveCriticalSection(&winusb_cs);
++
++    if (request)
++    {
++        IoCancelIrp(request->lower_irp);
++        KeWaitForSingleObject(&request->completed, Executive, KernelMode, FALSE, NULL);
++        release_request(request);
++    }
++    while (!list_empty(&queue))
++    {
++        request = LIST_ENTRY(list_head(&queue), struct request, entry);
++        list_remove(&request->entry);
++        complete_request(request, STATUS_CANCELLED, 0);
++    }
++}
++
++/* Stop all requests of a device, and wait until they are gone. */
++static void abort_device(struct winusb_device *device)
++{
++    unsigned int i;
++
++    for (i = 0; i < device->pipe_count; ++i)
++        abort_pipe(&device->pipes[i]);
++    KeWaitForSingleObject(&device->idle, Executive, KernelMode, FALSE, NULL);
++}
++
++static void free_pipes(struct winusb_device *device)
++{
++    unsigned int i;
++
++    for (i = 0; i < device->pipe_count; ++i)
++        free(device->pipes[i].kept);
++    free(device->pipes);
++    device->pipes = NULL;
++    device->pipe_count = 0;
++}
++
++/* Select the configuration, which claims the interface, and get the pipes. */
++static NTSTATUS configure_device(struct winusb_device *device)
++{
++    USBD_INTERFACE_LIST_ENTRY interfaces[2] = {{0}};
++    USBD_INTERFACE_INFORMATION *info;
++    NTSTATUS status;
++    unsigned int i;
++    URB *urb;
++
++    if (!(interfaces[0].InterfaceDescriptor = USBD_ParseConfigurationDescriptorEx(device->config,
++            device->config, -1, 0, -1, -1, -1)))
++        return STATUS_DEVICE_DATA_ERROR;
++    if (!(urb = USBD_CreateConfigurationRequestEx(device->config, interfaces)))
++        return STATUS_NO_MEMORY;
++
++    if (!(status = submit_urb_sync(device, urb)))
++    {
++        info = &urb->UrbSelectConfiguration.Interface;
++        if (!(device->pipes = calloc(max(info->NumberOfPipes, 1), sizeof(*device->pipes))))
++            status = STATUS_NO_MEMORY;
++        else
++        {
++            for (i = 0; i < info->NumberOfPipes; ++i)
++            {
++                struct winusb_pipe *pipe = &device->pipes[i];
++
++                pipe->device = device;
++                pipe->handle = info->Pipes[i].PipeHandle;
++                pipe->address = info->Pipes[i].EndpointAddress;
++                /* the upper bits are not part of the size */
++                pipe->packet_size = max(info->Pipes[i].MaximumPacketSize & 0x7ff, 1);
++                list_init(&pipe->queue);
++            }
++            device->pipe_count = info->NumberOfPipes;
++        }
++    }
++    ExFreePool(urb);
++    return status;
++}
++
++/* Release the interface, so that other programs can use the device. */
++static void unconfigure_device(struct winusb_device *device)
++{
++    struct _URB_SELECT_CONFIGURATION urb = {0};
++
++    urb.Hdr.Length = sizeof(urb);
++    urb.Hdr.Function = URB_FUNCTION_SELECT_CONFIGURATION;
++    submit_urb_sync(device, (URB *)&urb);
++}
++
++static NTSTATUS complete_irp(IRP *irp, NTSTATUS status)
++{
++    irp->IoStatus.Status = status;
++    irp->IoStatus.Information = 0;
++    IoCompleteRequest(irp, IO_NO_INCREMENT);
++    return status;
++}
++
++/* Serializes opening, closing and removing the device. Taken before winusb_cs. */
++static CRITICAL_SECTION config_cs;
++static CRITICAL_SECTION_DEBUG config_cs_debug =
++{
++    0, 0, &config_cs, { &config_cs_debug.ProcessLocksList, &config_cs_debug.ProcessLocksList },
++    0, 0, { (DWORD_PTR)(__FILE__ ": config_cs") }
++};
++static CRITICAL_SECTION config_cs = { &config_cs_debug, -1, 0, 0, 0, 0 };
++
++static NTSTATUS WINAPI driver_create(DEVICE_OBJECT *device_obj, IRP *irp)
++{
++    FILE_OBJECT *file = IoGetCurrentIrpStackLocation(irp)->FileObject;
++    struct winusb_device *device = device_obj->DeviceExtension;
++    NTSTATUS status = STATUS_SUCCESS;
++
++    TRACE("device %p, irp %p.\n", device, irp);
++
++    EnterCriticalSection(&config_cs);
++    if (device->removed)
++        status = STATUS_DEVICE_NOT_CONNECTED;
++    else if (device->opened) /* programs would get each other's data */
++        status = STATUS_ACCESS_DENIED;
++    else if ((status = configure_device(device)))
++    {
++        WARN("Failed to configure the device, status %#lx.\n", status);
++        unconfigure_device(device);
++    }
++    else
++        device->opened = TRUE;
++    /* Wine also closes files that failed to open; see driver_close() */
++    file->FsContext = status ? NULL : device;
++    LeaveCriticalSection(&config_cs);
++
++    return complete_irp(irp, status);
++}
++
++static NTSTATUS WINAPI driver_close(DEVICE_OBJECT *device_obj, IRP *irp)
++{
++    FILE_OBJECT *file = IoGetCurrentIrpStackLocation(irp)->FileObject;
++    struct winusb_device *device = device_obj->DeviceExtension;
++
++    TRACE("device %p, irp %p.\n", device, irp);
++
++    EnterCriticalSection(&config_cs);
++    if (file->FsContext)
++    {
++        if (!device->removed)
++        {
++            abort_device(device);
++            unconfigure_device(device);
++            free_pipes(device);
++        }
++        device->opened = FALSE;
++    }
++    LeaveCriticalSection(&config_cs);
++
++    return complete_irp(irp, STATUS_SUCCESS);
++}
++
++static struct winusb_pipe *get_pipe(struct winusb_device *device, UINT32 address)
++{
++    unsigned int i;
++
++    for (i = 0; i < device->pipe_count; ++i)
++        if (device->pipes[i].address == address) return &device->pipes[i];
++    WARN("The device has no pipe %#x.\n", address);
++    return NULL;
++}
++
++static NTSTATUS queue_request(struct winusb_pipe *pipe, IRP *irp, void *data, ULONG size, BOOL read)
++{
++    struct winusb_device *device = pipe->device;
++    struct request *request;
++
++    if (size > MAXLONG - pipe->packet_size) return complete_irp(irp, STATUS_INVALID_PARAMETER);
++
++    if (!(request = calloc(1, sizeof(*request)))) return complete_irp(irp, STATUS_NO_MEMORY);
++    request->refcount = 2; /* one for the pipe, one for this function */
++    KeInitializeEvent(&request->completed, NotificationEvent, FALSE);
++    request->pipe = pipe;
++    request->irp = irp;
++    request->size = size;
++    request->data = data;
++    request->lower_irp = IoAllocateIrp(device->lower->StackSize, FALSE);
++    if (read) request->buffer = malloc(size + pipe->packet_size);
++    if (!request->lower_irp || (read && !request->buffer))
++    {
++        if (request->lower_irp) IoFreeIrp(request->lower_irp);
++        free(request->buffer);
++        free(request);
++        return complete_irp(irp, STATUS_NO_MEMORY);
++    }
++
++    IoMarkIrpPending(irp);
++    irp->Tail.Overlay.DriverContext[0] = request;
++
++    EnterCriticalSection(&winusb_cs);
++    if (!device->request_count++) KeClearEvent(&device->idle);
++    list_add_tail(&pipe->queue, &request->entry);
++    request->queued = TRUE;
++    IoSetCancelRoutine(irp, cancel_request);
++    LeaveCriticalSection(&winusb_cs);
++
++    send_requests(pipe);
++    release_request(request);
++    return STATUS_PENDING;
++}
++
++static NTSTATUS set_policy(struct winusb_pipe *pipe, UINT32 policy, UINT32 value)
++{
++    switch (policy)
++    {
++        case PIPE_TRANSFER_TIMEOUT:
++            pipe->timeout = value;
++            return STATUS_SUCCESS;
++
++        case AUTO_FLUSH:
++            if (!(pipe->address & USB_ENDPOINT_DIRECTION_MASK)) return STATUS_INVALID_PARAMETER;
++            pipe->auto_flush = value;
++            return STATUS_SUCCESS;
++
++        default:
++            FIXME("Unhandled policy %#x.\n", policy);
++            return STATUS_NOT_SUPPORTED;
++    }
++}
++
++static void flush_pipe(struct winusb_pipe *pipe)
++{
++    EnterCriticalSection(&winusb_cs);
++    free(pipe->kept);
++    pipe->kept = NULL;
++    pipe->kept_size = 0;
++    LeaveCriticalSection(&winusb_cs);
++}
++
++static NTSTATUS handle_ioctl(struct winusb_device *device, IRP *irp)
++{
++    IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation(irp);
++    ULONG code = stack->Parameters.DeviceIoControl.IoControlCode;
++    ULONG size = stack->Parameters.DeviceIoControl.InputBufferLength;
++    const struct winusb_policy_params *policy = irp->AssociatedIrp.SystemBuffer;
++    const struct winusb_pipe_params *params = irp->AssociatedIrp.SystemBuffer;
++    struct winusb_pipe *pipe;
++
++    if (device->removed) return complete_irp(irp, STATUS_DEVICE_NOT_CONNECTED);
++    if (code == IOCTL_WINUSB_INITIALIZE) return complete_irp(irp, STATUS_SUCCESS);
++
++    if (IOCTL_WINUSB_IS_WRITE_PIPE(code))
++    {
++        if (!(pipe = get_pipe(device, IOCTL_WINUSB_GET_WRITE_PIPE(code)))
++                || (pipe->address & USB_ENDPOINT_DIRECTION_MASK))
++            return complete_irp(irp, STATUS_INVALID_PARAMETER);
++        return queue_request(pipe, irp, irp->AssociatedIrp.SystemBuffer, size, FALSE);
++    }
++
++    if (size < (code == IOCTL_WINUSB_SET_POLICY ? sizeof(*policy) : sizeof(*params)))
++        return complete_irp(irp, STATUS_INVALID_PARAMETER);
++    if (!(pipe = get_pipe(device, params->pipe))) return complete_irp(irp, STATUS_INVALID_PARAMETER);
++
++    switch (code)
++    {
++        case IOCTL_WINUSB_READ_PIPE:
++            if (!(pipe->address & USB_ENDPOINT_DIRECTION_MASK)) return complete_irp(irp, STATUS_INVALID_PARAMETER);
++            size = stack->Parameters.DeviceIoControl.OutputBufferLength;
++            if (!size) return complete_irp(irp, STATUS_SUCCESS);
++            return queue_request(pipe, irp, MmGetSystemAddressForMdlSafe(irp->MdlAddress, NormalPagePriority), size, TRUE);
++
++        case IOCTL_WINUSB_ABORT_PIPE:
++            abort_pipe(pipe);
++            return complete_irp(irp, STATUS_SUCCESS);
++
++        case IOCTL_WINUSB_FLUSH_PIPE:
++            flush_pipe(pipe);
++            return complete_irp(irp, STATUS_SUCCESS);
++
++        case IOCTL_WINUSB_SET_POLICY:
++            return complete_irp(irp, set_policy(pipe, policy->policy, policy->value));
++
++        default:
++            FIXME("Unhandled ioctl %#lx.\n", code);
++            return complete_irp(irp, STATUS_NOT_SUPPORTED);
++    }
++}
++
++static NTSTATUS WINAPI driver_ioctl(DEVICE_OBJECT *device_obj, IRP *irp)
++{
++    struct winusb_device *device = device_obj->DeviceExtension;
++    NTSTATUS status;
++
++    TRACE("device %p, irp %p.\n", device, irp);
++
++    /* the device must not be removed while a request is being queued */
++    EnterCriticalSection(&config_cs);
++    status = handle_ioctl(device, irp);
++    LeaveCriticalSection(&config_cs);
++    return status;
++}
++
++/* The device is gone. Fail all requests, and refuse new ones. */
++static void remove_device(struct winusb_device *device)
++{
++    EnterCriticalSection(&config_cs);
++    if (!device->removed)
++    {
++        device->removed = TRUE;
++        unregister_interfaces(device);
++        abort_device(device);
++        unconfigure_device(device);
++        free_pipes(device);
++    }
++    LeaveCriticalSection(&config_cs);
++}
++
++static NTSTATUS WINAPI driver_pnp(DEVICE_OBJECT *device_obj, IRP *irp)
++{
++    IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation(irp);
++    struct winusb_device *device = device_obj->DeviceExtension;
++    DEVICE_OBJECT *lower = device->lower;
++    NTSTATUS status;
++
++    TRACE("device_obj %p, irp %p, minor function %#x.\n", device_obj, irp, stack->MinorFunction);
++
++    switch (stack->MinorFunction)
++    {
++        case IRP_MN_START_DEVICE:
++            /* wineusb completes this one immediately, and needs nothing started */
++            if ((status = read_config_descriptor(device)))
++            {
++                ERR("Failed to read the configuration descriptor, status %#lx.\n", status);
++                irp->IoStatus.Status = status;
++                IoCompleteRequest(irp, IO_NO_INCREMENT);
++                return status;
++            }
++            register_interfaces(device);
++            break;
++
++        case IRP_MN_SURPRISE_REMOVAL:
++            remove_device(device);
++            break;
++
++        case IRP_MN_REMOVE_DEVICE:
++            remove_device(device);
++            IoSkipCurrentIrpStackLocation(irp);
++            status = IoCallDriver(lower, irp);
++            IoDetachDevice(lower);
++            free(device->config);
++            IoDeleteDevice(device_obj);
++            return status;
++    }
++
++    IoSkipCurrentIrpStackLocation(irp);
++    return IoCallDriver(lower, irp);
++}
++
++static NTSTATUS WINAPI driver_add_device(DRIVER_OBJECT *driver, DEVICE_OBJECT *pdo)
++{
++    struct winusb_device *device;
++    DEVICE_OBJECT *fdo;
++    NTSTATUS status;
++
++    TRACE("driver %p, pdo %p.\n", driver, pdo);
++
++    if ((status = IoCreateDevice(driver, sizeof(*device), NULL, FILE_DEVICE_UNKNOWN, 0, FALSE, &fdo)))
++    {
++        ERR("Failed to create FDO, status %#lx.\n", status);
++        return status;
++    }
++
++    device = fdo->DeviceExtension;
++    memset(device, 0, sizeof(*device));
++    device->fdo = fdo;
++    device->pdo = pdo;
++    KeInitializeEvent(&device->idle, NotificationEvent, TRUE);
++    device->lower = IoAttachDeviceToDeviceStack(fdo, pdo);
++    fdo->Flags &= ~DO_DEVICE_INITIALIZING;
++    return STATUS_SUCCESS;
++}
++
++static void WINAPI driver_unload(DRIVER_OBJECT *driver)
++{
++}
++
++NTSTATUS WINAPI DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *path)
++{
++    TRACE("driver %p, path %s.\n", driver, debugstr_w(path->Buffer));
++
++    driver->DriverExtension->AddDevice = driver_add_device;
++    driver->DriverUnload = driver_unload;
++    driver->MajorFunction[IRP_MJ_CREATE] = driver_create;
++    driver->MajorFunction[IRP_MJ_CLOSE] = driver_close;
++    driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = driver_ioctl;
++    driver->MajorFunction[IRP_MJ_PNP] = driver_pnp;
++    return STATUS_SUCCESS;
++}
+diff --git a/dlls/winusb.sys/winusb.inf b/dlls/winusb.sys/winusb.inf
+new file mode 100644
+index 00000000000..14a382d3b7c
+--- /dev/null
++++ b/dlls/winusb.sys/winusb.inf
+@@ -0,0 +1,32 @@
++[Version]
++Signature="$CHICAGO$"
++ClassGuid={88bae032-5a81-49f0-bc3d-a4ff138216d6}
++Class=USBDevice
++
++[Manufacturer]
++Wine=mfg_section
++
++[mfg_section]
++WinUSB device=device_section,USB\MS_COMP_WINUSB
++XGecu programmer=xgecu_section,USB\VID_A466&PID_0A53
++
++[device_section.Services]
++AddService = winusb,0x2,svc_section
++
++[xgecu_section.HW]
++AddReg = xgecu_reg
++
++[xgecu_section.Services]
++AddService = winusb,0x2,svc_section
++
++[xgecu_reg]
++HKR,,"DeviceInterfaceGUIDs",0x10000,"{E7E8BA13-2A81-446E-A11E-72398FBDA82F}"
++
++[svc_section]
++Description="Wine WinUSB driver"
++DisplayName="Wine WinUSB"
++ServiceBinary="%12%\winusb.sys"
++LoadOrderGroup="WinePlugPlay"
++ServiceType=1
++StartType=3
++ErrorControl=1
+diff --git a/dlls/winusb.sys/winusb.rc b/dlls/winusb.sys/winusb.rc
+new file mode 100644
+index 00000000000..56fadc941b1
+--- /dev/null
++++ b/dlls/winusb.sys/winusb.rc
+@@ -0,0 +1,22 @@
++/*
++ * winusb.sys resources
++ *
++ * Copyright 2026 Mark Dymek
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* @makedep: winusb.inf */
++1 WINE_DATA_FILE winusb.inf
+diff --git a/dlls/winusb.sys/winusb_ioctl.h b/dlls/winusb.sys/winusb_ioctl.h
+new file mode 100644
+index 00000000000..1ace994f218
+--- /dev/null
++++ b/dlls/winusb.sys/winusb_ioctl.h
+@@ -0,0 +1,52 @@
++/*
++ * Private interface between winusb.dll and winusb.sys
++ *
++ * Copyright 2026 Mark Dymek
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_WINUSB_IOCTL_H
++#define __WINE_WINUSB_IOCTL_H
++
++#define IOCTL_WINUSB_READ_PIPE   CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800, METHOD_OUT_DIRECT, FILE_ANY_ACCESS)
++#define IOCTL_WINUSB_ABORT_PIPE  CTL_CODE(FILE_DEVICE_UNKNOWN, 0x802, METHOD_BUFFERED,   FILE_ANY_ACCESS)
++#define IOCTL_WINUSB_FLUSH_PIPE  CTL_CODE(FILE_DEVICE_UNKNOWN, 0x803, METHOD_BUFFERED,   FILE_ANY_ACCESS)
++#define IOCTL_WINUSB_SET_POLICY  CTL_CODE(FILE_DEVICE_UNKNOWN, 0x804, METHOD_BUFFERED,   FILE_ANY_ACCESS)
++#define IOCTL_WINUSB_INITIALIZE  CTL_CODE(FILE_DEVICE_UNKNOWN, 0x805, METHOD_BUFFERED,   FILE_ANY_ACCESS)
++
++/* The input is the data to write. The pipe is part of the code, because Wine
++ * handles METHOD_IN_DIRECT like METHOD_OUT_DIRECT: it fails if the data is in
++ * read-only memory. */
++#define IOCTL_WINUSB_WRITE_PIPE(pipe) CTL_CODE(FILE_DEVICE_UNKNOWN, 0x900 | (pipe), METHOD_BUFFERED, FILE_ANY_ACCESS)
++#define IOCTL_WINUSB_IS_WRITE_PIPE(code) (((code) & ~(0xff << 2)) == IOCTL_WINUSB_WRITE_PIPE(0))
++#define IOCTL_WINUSB_GET_WRITE_PIPE(code) (((code) >> 2) & 0xff)
++
++/* These have the same layout in 32-bit and 64-bit programs. */
++
++/* input of the read, abort and flush ioctls */
++struct winusb_pipe_params
++{
++    UINT32 pipe;
++};
++
++struct winusb_policy_params
++{
++    UINT32 pipe;
++    UINT32 policy;
++    UINT32 value;
++};
++
++#endif
+diff --git a/dlls/winusb/main.c b/dlls/winusb/main.c
+index 52682a5f53d..e066615ab13 100644
+--- a/dlls/winusb/main.c
++++ b/dlls/winusb/main.c
+@@ -17,20 +17,170 @@
+  */
+ 
+ #include <stdarg.h>
++#include <stdlib.h>
+ 
+ #include "windef.h"
+ #include "winbase.h"
++#include "winioctl.h"
+ #include "winusb.h"
++#include "winusbio.h"
+ 
+ #include "wine/debug.h"
+ 
++#include "../winusb.sys/winusb_ioctl.h"
++
+ WINE_DEFAULT_DEBUG_CHANNEL(winusb);
+ 
++struct winusb_interface
++{
++    HANDLE file;
++};
++
++/* Send an ioctl to winusb.sys. If the caller gives no OVERLAPPED, wait for the
++ * result; the file is normally opened for overlapped I/O. */
++static BOOL winusb_ioctl( WINUSB_INTERFACE_HANDLE handle, DWORD code, void *params, DWORD params_size,
++                          void *buffer, DWORD size, DWORD *transferred, OVERLAPPED *overlapped )
++{
++    struct winusb_interface *iface = handle;
++    OVERLAPPED sync = {0};
++    DWORD count = 0;
++    BOOL ret;
++
++    if (!iface)
++    {
++        SetLastError( ERROR_INVALID_HANDLE );
++        return FALSE;
++    }
++    if (overlapped)
++        return DeviceIoControl( iface->file, code, params, params_size, buffer, size, transferred, overlapped );
++
++    if (!(sync.hEvent = CreateEventW( NULL, TRUE, FALSE, NULL ))) return FALSE;
++    /* the low bit keeps the result away from the caller's completion port */
++    sync.hEvent = (HANDLE)((ULONG_PTR)sync.hEvent | 1);
++    ret = DeviceIoControl( iface->file, code, params, params_size, buffer, size, NULL, &sync );
++    if (ret || GetLastError() == ERROR_IO_PENDING)
++        ret = GetOverlappedResult( iface->file, &sync, &count, TRUE );
++    if (transferred) *transferred = count;
++    CloseHandle( (HANDLE)((ULONG_PTR)sync.hEvent & ~(ULONG_PTR)1) );
++    return ret;
++}
++
++/***********************************************************************
++ *           WinUsb_AbortPipe (winusb.@)
++ */
++BOOL WINAPI WinUsb_AbortPipe( WINUSB_INTERFACE_HANDLE handle, UCHAR pipe )
++{
++    struct winusb_pipe_params params = {pipe};
++
++    TRACE( "handle %p, pipe %#x\n", handle, pipe );
++
++    return winusb_ioctl( handle, IOCTL_WINUSB_ABORT_PIPE, &params, sizeof(params), NULL, 0, NULL, NULL );
++}
++
++/***********************************************************************
++ *           WinUsb_FlushPipe (winusb.@)
++ */
++BOOL WINAPI WinUsb_FlushPipe( WINUSB_INTERFACE_HANDLE handle, UCHAR pipe )
++{
++    struct winusb_pipe_params params = {pipe};
++
++    TRACE( "handle %p, pipe %#x\n", handle, pipe );
++
++    return winusb_ioctl( handle, IOCTL_WINUSB_FLUSH_PIPE, &params, sizeof(params), NULL, 0, NULL, NULL );
++}
++
+ /***********************************************************************
+  *           WinUsb_Free (winusb.@)
+  */
+-BOOL WINAPI WinUsb_Free(WINUSB_INTERFACE_HANDLE handle)
++BOOL WINAPI WinUsb_Free( WINUSB_INTERFACE_HANDLE handle )
+ {
+-    FIXME( "(%p) - stub\n", handle );
++    TRACE( "handle %p\n", handle );
++
++    if (!handle)
++    {
++        SetLastError( ERROR_INVALID_HANDLE );
++        return FALSE;
++    }
++    free( handle );
+     return TRUE;
+ }
++
++/***********************************************************************
++ *           WinUsb_Initialize (winusb.@)
++ */
++BOOL WINAPI WinUsb_Initialize( HANDLE file, WINUSB_INTERFACE_HANDLE *handle )
++{
++    struct winusb_interface *iface;
++
++    TRACE( "file %p, handle %p\n", file, handle );
++
++    if (!handle)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    if (!(iface = malloc( sizeof(*iface) )))
++    {
++        SetLastError( ERROR_NOT_ENOUGH_MEMORY );
++        return FALSE;
++    }
++    iface->file = file;
++    if (!winusb_ioctl( iface, IOCTL_WINUSB_INITIALIZE, NULL, 0, NULL, 0, NULL, NULL ))
++    {
++        free( iface );
++        return FALSE;
++    }
++    *handle = iface;
++    return TRUE;
++}
++
++/***********************************************************************
++ *           WinUsb_ReadPipe (winusb.@)
++ */
++BOOL WINAPI WinUsb_ReadPipe( WINUSB_INTERFACE_HANDLE handle, UCHAR pipe, UCHAR *buffer, ULONG size,
++                             ULONG *transferred, OVERLAPPED *overlapped )
++{
++    struct winusb_pipe_params params = {pipe};
++
++    TRACE( "handle %p, pipe %#x, buffer %p, size %lu, transferred %p, overlapped %p\n",
++           handle, pipe, buffer, size, transferred, overlapped );
++
++    return winusb_ioctl( handle, IOCTL_WINUSB_READ_PIPE, &params, sizeof(params),
++                         buffer, size, transferred, overlapped );
++}
++
++/***********************************************************************
++ *           WinUsb_SetPipePolicy (winusb.@)
++ */
++BOOL WINAPI WinUsb_SetPipePolicy( WINUSB_INTERFACE_HANDLE handle, UCHAR pipe, ULONG policy,
++                                  ULONG size, void *value )
++{
++    struct winusb_policy_params params = {pipe, policy};
++
++    TRACE( "handle %p, pipe %#x, policy %#lx, size %lu, value %p\n", handle, pipe, policy, size, value );
++
++    if (value && policy == PIPE_TRANSFER_TIMEOUT && size == sizeof(ULONG))
++        params.value = *(ULONG *)value;
++    else if (value && policy == AUTO_FLUSH && size >= sizeof(UCHAR))
++        params.value = !!*(UCHAR *)value; /* some programs pass a ULONG */
++    else
++    {
++        FIXME( "Unsupported policy %#lx, size %lu\n", policy, size );
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    return winusb_ioctl( handle, IOCTL_WINUSB_SET_POLICY, &params, sizeof(params), NULL, 0, NULL, NULL );
++}
++
++/***********************************************************************
++ *           WinUsb_WritePipe (winusb.@)
++ */
++BOOL WINAPI WinUsb_WritePipe( WINUSB_INTERFACE_HANDLE handle, UCHAR pipe, UCHAR *buffer, ULONG size,
++                              ULONG *transferred, OVERLAPPED *overlapped )
++{
++    TRACE( "handle %p, pipe %#x, buffer %p, size %lu, transferred %p, overlapped %p\n",
++           handle, pipe, buffer, size, transferred, overlapped );
++
++    return winusb_ioctl( handle, IOCTL_WINUSB_WRITE_PIPE(pipe), buffer, size,
++                         NULL, 0, transferred, overlapped );
++}
+diff --git a/dlls/winusb/winusb.spec b/dlls/winusb/winusb.spec
+index a0b57d58096..43b599ec029 100644
+--- a/dlls/winusb/winusb.spec
++++ b/dlls/winusb/winusb.spec
+@@ -1,6 +1,6 @@
+-@ stub WinUsb_AbortPipe
++@ stdcall WinUsb_AbortPipe(ptr long)
+ @ stub WinUsb_ControlTransfer
+-@ stub WinUsb_FlushPipe
++@ stdcall WinUsb_FlushPipe(ptr long)
+ @ stdcall WinUsb_Free(ptr)
+ @ stub WinUsb_GetAssociatedInterface
+ @ stub WinUsb_GetCurrentAlternateSetting
+@@ -8,15 +8,15 @@
+ @ stub WinUsb_GetOverlappedResult
+ @ stub WinUsb_GetPipePolicy
+ @ stub WinUsb_GetPowerPolicy
+-@ stub WinUsb_Initialize
++@ stdcall WinUsb_Initialize(long ptr)
+ @ stub WinUsb_ParseConfigurationDescriptor
+ @ stub WinUsb_ParseDescriptors
+ @ stub WinUsb_QueryDeviceInformation
+ @ stub WinUsb_QueryInterfaceSettings
+ @ stub WinUsb_QueryPipe
+-@ stub WinUsb_ReadPipe
++@ stdcall WinUsb_ReadPipe(ptr long ptr long ptr ptr)
+ @ stub WinUsb_ResetPipe
+ @ stub WinUsb_SetCurrentAlternateSetting
+-@ stub WinUsb_SetPipePolicy
++@ stdcall WinUsb_SetPipePolicy(ptr long long long ptr)
+ @ stub WinUsb_SetPowerPolicy
+-@ stub WinUsb_WritePipe
++@ stdcall WinUsb_WritePipe(ptr long ptr long ptr ptr)
+diff --git a/include/Makefile.in b/include/Makefile.in
+index 3f23c63d3ea..e4b6f46de57 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -1194,6 +1194,7 @@ SOURCES = \
+ 	winternl.h \
+ 	wintrust.h \
+ 	winusb.h \
++	winusbio.h \
+ 	winuser.h \
+ 	winuser.rh \
+ 	winver.h \
+diff --git a/include/ddk/usb100.h b/include/ddk/usb100.h
+index d8d3ca9947e..eb5117265b2 100644
+--- a/include/ddk/usb100.h
++++ b/include/ddk/usb100.h
+@@ -48,6 +48,8 @@ typedef struct _USB_DEVICE_DESCRIPTOR {
+ } USB_DEVICE_DESCRIPTOR;
+ typedef struct _USB_DEVICE_DESCRIPTOR *PUSB_DEVICE_DESCRIPTOR;
+ 
++#define USB_ENDPOINT_DIRECTION_MASK       0x80
++
+ #define USB_ENDPOINT_TYPE_MASK            0x03
+ #define USB_ENDPOINT_TYPE_CONTROL         0x00
+ #define USB_ENDPOINT_TYPE_ISOCHRONOUS     0x01
+diff --git a/include/winusb.h b/include/winusb.h
+index 77b686b4c7c..c2cfa603d2b 100644
+--- a/include/winusb.h
++++ b/include/winusb.h
+@@ -25,7 +25,13 @@ extern "C" {
+ 
+ typedef PVOID WINUSB_INTERFACE_HANDLE, *PWINUSB_INTERFACE_HANDLE;
+ 
++BOOL WINAPI WinUsb_AbortPipe(WINUSB_INTERFACE_HANDLE,UCHAR);
++BOOL WINAPI WinUsb_FlushPipe(WINUSB_INTERFACE_HANDLE,UCHAR);
+ BOOL WINAPI WinUsb_Free(WINUSB_INTERFACE_HANDLE);
++BOOL WINAPI WinUsb_Initialize(HANDLE,PWINUSB_INTERFACE_HANDLE);
++BOOL WINAPI WinUsb_ReadPipe(WINUSB_INTERFACE_HANDLE,UCHAR,PUCHAR,ULONG,PULONG,LPOVERLAPPED);
++BOOL WINAPI WinUsb_SetPipePolicy(WINUSB_INTERFACE_HANDLE,UCHAR,ULONG,ULONG,PVOID);
++BOOL WINAPI WinUsb_WritePipe(WINUSB_INTERFACE_HANDLE,UCHAR,PUCHAR,ULONG,PULONG,LPOVERLAPPED);
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/include/winusbio.h b/include/winusbio.h
+new file mode 100644
+index 00000000000..d3381506efa
+--- /dev/null
++++ b/include/winusbio.h
+@@ -0,0 +1,34 @@
++/*
++ * WinUSB pipe policies
++ *
++ * Copyright 2026 Mark Dymek
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WUSBIO_H__
++#define __WUSBIO_H__
++
++#define SHORT_PACKET_TERMINATE  0x01
++#define AUTO_CLEAR_STALL        0x02
++#define PIPE_TRANSFER_TIMEOUT   0x03
++#define IGNORE_SHORT_PACKETS    0x04
++#define ALLOW_PARTIAL_READS     0x05
++#define AUTO_FLUSH              0x06
++#define RAW_IO                  0x07
++#define MAXIMUM_TRANSFER_SIZE   0x08
++#define RESET_PIPE_ON_RESUME    0x09
++
++#endif /* __WUSBIO_H__ */
+diff --git a/loader/wine.inf.in b/loader/wine.inf.in
+index 9288b580b68..a1e00954c2c 100644
+--- a/loader/wine.inf.in
++++ b/loader/wine.inf.in
+@@ -1252,6 +1252,7 @@ winebus.inf,"@%12%\winebus.sys,-1"
+ winehid.inf,"@%12%\winehid.sys,-1"
+ wineusb.inf,"@%12%\wineusb.sys,-1"
+ winexinput.inf,"@%12%\winexinput.sys,-1"
++winusb.inf,"@%12%\winusb.sys,-1"
+ 
+ [NlsFiles]
+ c_037.nls

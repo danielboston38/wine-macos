@@ -30,6 +30,14 @@ check_wine_config() {
         || die "Wine configured with a Vulkan library other than the bundled MoltenVK (rebuild with --clean)"
 }
 
+# check_wine_usb <config.log>: die unless configure found a usable libusb.
+# Wine links libusb instead of loading it by name, so config.h has no SONAME
+# for it; when the check fails, configure only drops wineusb.sys and goes on.
+check_wine_usb() {
+    grep -q '^ac_cv_func_libusb_interrupt_event_handler=yes$' "$1" \
+        || die "Wine configured without libusb (USB devices would not be supported)"
+}
+
 # configure_wine <src> <build> <stage>: run configure in build, unless an
 # earlier run left config.status there and deps/manifest.sh has not changed
 # since. configure records each bundled library's file name (e.g.
@@ -53,6 +61,7 @@ configure_wine() {
         echo "$deps_sum" > "$build/deps-manifest.sha256"
     fi
     check_wine_config "$build/include/config.h"
+    check_wine_usb "$build/config.log"
 }
 
 # apply_patches <src> <patch_dir>: apply <patch_dir>/*.patch to the Wine
@@ -67,7 +76,7 @@ apply_patches() {
     sum=$(cat "${patches[@]}" | shasum -a 256)
     if [ -e "$stamp" ]; then
         [ "$(cat "$stamp")" = "$sum" ] && return 0
-        die "patches in $dir changed since they were applied to $src; reset it first: git -C \"$src\" checkout -- . && rm \"$stamp\""
+        die "patches in $dir changed since they were applied to $src; reset it first: git -C \"$src\" checkout -- . && git -C \"$src\" clean -fd && rm \"$stamp\""
     fi
     for patch in "${patches[@]}"; do
         log "applying $(basename "$patch")"
